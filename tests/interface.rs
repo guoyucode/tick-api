@@ -20,7 +20,7 @@ fn default_callbacks() -> R {
         abi::api_version().as_bytes(),
         env!("CARGO_PKG_VERSION").as_bytes()
     );
-    assert_eq!(strategy_name(&Sample).as_bytes(), "接口样本".as_bytes());
+    assert_eq!(api.get_strategy_name(), "接口样本");
     // 模拟没有开启盘口、没有交易会话的宿主。
     let host = HostApi {
         submit: no_order,
@@ -45,7 +45,10 @@ fn default_callbacks() -> R {
         assert!(order.orderbook().is_none());
         assert!(std::ptr::eq(order.row, &row));
         assert_eq!((api.lifecycle)(api.instance, &ctx, Lifecycle::Init), 0);
-        assert_eq!((api.market.on_order)(api.instance, &ctx, &order), 0);
+        assert_eq!(
+            (api.market.on_order)(api.instance, &ctx, &row.input(), None),
+            0
+        );
         assert_eq!(
             (api.trade.on_account)(api.instance, &ctx, &Account::default()),
             0
@@ -87,22 +90,22 @@ fn market_events_deref_to_borrowed_rows() -> R {
     let order = Order::new(&order_row, None);
     let borrowed: &OrderRow<'_> = &order;
     assert!(std::ptr::eq(borrowed, order.row));
-    assert_eq!(order.order_id.to_value()?, 56);
+    assert_eq!(*order.order_id, 56);
 
     let trade_row =
         TradeRow::parse(b"000001.SZ,000001,20260105,093001010,99,0,0,B,114300,100,1,3")?;
     let trade = Trade::new(&trade_row, None);
     let borrowed: &TradeRow<'_> = &trade;
     assert!(std::ptr::eq(borrowed, trade.row));
-    assert_eq!(trade.trade_price.to_value()?, 114300);
+    assert_eq!(*trade.trade_price, 114300);
 
     let withdrawal = OrderRow::parse(b"600000.SH,600000,20260105,093001020,124,56,D,B,124600,80")?;
     let cancel_row = CancelRow::from_sh(&withdrawal).unwrap();
     let cancel = Cancel::new(&cancel_row, None);
     let borrowed: &CancelRow<'_> = &cancel;
     assert!(std::ptr::eq(borrowed, cancel.row));
-    assert_eq!(cancel.qty.to_value()?, 80);
-    assert_eq!(cancel.order_id.to_value()?, order.order_id.to_value()?);
+    assert_eq!(*cancel.qty, 80);
+    assert_eq!(*cancel.order_id, *order.order_id);
     Ok(())
 }
 

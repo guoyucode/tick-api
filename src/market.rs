@@ -2,7 +2,18 @@
 use crate::rows::*;
 use std::ops::Deref;
 
+/// 沪深统一撤单的跨库视图，只传递母单与价量的原始字节范围。
 #[repr(C)]
+pub struct CancelInput<'a> {
+    symbol: Symbol,
+    side: u8,
+    time: BytesRef<'a>,
+    cancel_seq: BytesRef<'a>,
+    order_id: BytesRef<'a>,
+    price: BytesRef<'a>,
+    qty: BytesRef<'a>,
+}
+
 #[derive(Debug)]
 pub struct CancelRow<'a> {
     pub symbol: Symbol,
@@ -18,6 +29,32 @@ pub struct CancelRow<'a> {
 }
 
 impl<'a> CancelRow<'a> {
+    /// 将统一撤单的原始字段借给策略，保留母单号的前导零与空白。
+    pub fn input(&self) -> CancelInput<'a> {
+        CancelInput {
+            symbol: self.symbol,
+            side: self.side,
+            time: BytesRef::new(self.time.as_bytes()),
+            cancel_seq: BytesRef::new(self.cancel_seq.as_bytes()),
+            order_id: BytesRef::new(self.order_id.as_bytes()),
+            price: BytesRef::new(self.price.as_bytes()),
+            qty: BytesRef::new(self.qty.as_bytes()),
+        }
+    }
+
+    /// 各字段只在策略读取它们时解析，方向已由宿主区分。
+    pub(crate) fn from_input(input: &CancelInput<'a>) -> Self {
+        Self {
+            symbol: input.symbol,
+            side: input.side,
+            time: TimeRef::new(input.time),
+            cancel_seq: IdRef::new(input.cancel_seq),
+            order_id: IdRef::new(input.order_id),
+            price: PriceRef::new(input.price),
+            qty: QtyRef::new(input.qty),
+        }
+    }
+
     /// 从沪市 D 委托借用撤单字段，保持原始价格和数量。
     pub fn from_sh(row: &OrderRow<'a>) -> Option<Self> {
         if row.symbol.market != Market::SH || row.order_type.as_bytes() != b"D" {
@@ -25,11 +62,11 @@ impl<'a> CancelRow<'a> {
         }
         Some(Self {
             symbol: row.symbol,
-            time: row.time,
-            cancel_seq: row.order_seq,
-            order_id: row.order_id,
-            price: row.order_price,
-            qty: row.order_qty,
+            time: row.time.clone(),
+            cancel_seq: row.order_seq.clone(),
+            order_id: row.order_id.clone(),
+            price: row.order_price.clone(),
+            qty: row.order_qty.clone(),
             side: match row.order_code.as_bytes() {
                 b"B" => b'B',
                 b"S" => b'S',
@@ -43,19 +80,19 @@ impl<'a> CancelRow<'a> {
         if row.symbol.market != Market::SZ || row.trade_code.as_bytes() != b"C" {
             return None;
         }
-        let nonzero = |id: IdRef<'_>| id.as_bytes().iter().any(|b| matches!(b, b'1'..=b'9'));
-        let (side, id) = match (nonzero(row.bid_id), nonzero(row.ask_id)) {
-            (true, false) => (b'B', row.bid_id),
-            (false, true) => (b'S', row.ask_id),
+        let nonzero = |id: &IdRef<'_>| id.as_bytes().iter().any(|b| matches!(b, b'1'..=b'9'));
+        let (side, id) = match (nonzero(&row.bid_id), nonzero(&row.ask_id)) {
+            (true, false) => (b'B', row.bid_id.clone()),
+            (false, true) => (b'S', row.ask_id.clone()),
             _ => return None,
         };
         Some(Self {
             symbol: row.symbol,
-            time: row.time,
-            cancel_seq: row.trade_seq,
+            time: row.time.clone(),
+            cancel_seq: row.trade_seq.clone(),
             order_id: id,
-            price: row.trade_price,
-            qty: row.trade_qty,
+            price: row.trade_price.clone(),
+            qty: row.trade_qty.clone(),
             side,
         })
     }
@@ -145,7 +182,6 @@ impl<'a> BookSource<'a> {
 }
 
 /// 新增委托。直接读取 `order.order_id` 等原行字段，用 `order.orderbook()` 查询盘口。
-#[repr(C)]
 pub struct Order<'a> {
     /// 交易所委托号、买卖方向、委托价格和委托数量，直接借用原始字段。
     pub row: &'a OrderRow<'a>,
@@ -176,7 +212,6 @@ impl<'a> Order<'a> {
 }
 
 /// 市场逐笔成交。直接读取 `trade.trade_price` 等原行字段，用 `trade.orderbook()` 查询盘口。
-#[repr(C)]
 pub struct Trade<'a> {
     /// 成交编号、买卖母单号、成交价格和成交数量，直接借用原始字段。
     pub row: &'a TradeRow<'a>,
@@ -207,7 +242,6 @@ impl<'a> Trade<'a> {
 }
 
 /// 沪深市场撤单。直接读取 `cancel.qty` 等撤单字段，用 `cancel.orderbook()` 查询盘口。
-#[repr(C)]
 pub struct Cancel<'a> {
     /// 被撤母单号、撤单方向、价格和本次撤销数量，直接借用原始字段。
     pub row: &'a CancelRow<'a>,

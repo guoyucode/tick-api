@@ -15,7 +15,7 @@ pub mod trade;
 pub mod prelude {
     pub use crate::{
         R,
-        abi::{Context, PluginApi, strategy_name},
+        abi::{Context, PluginApi},
         market::*,
         rows::*,
         strategy::*,

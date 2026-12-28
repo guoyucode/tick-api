@@ -81,9 +81,9 @@ impl Strategy for 盘口演示 {
         self.尝试交易(ctx, || trade.orderbook())
     }
 
-    /// 两市撤单共用一个回调，母单号直接借用 CSV 原文。
+    /// 两市撤单共用一个回调。只统计有母单号的撤单，空白或无效的编号按零处理。
     fn on_cancel(&self, ctx: &Context<'_>, cancel: &Cancel<'_>) -> R {
-        if !cancel.order_id.as_bytes().is_empty() {
+        if *cancel.order_id != 0 {
             撤单数.set(撤单数.get() + 1);
         }
         self.尝试交易(ctx, || cancel.orderbook())
@@ -136,12 +136,6 @@ impl Strategy for 盘口演示 {
             .store(u64::from_le_bytes(data[8..].try_into()?), Ordering::Relaxed);
         Ok(())
     }
-}
-
-/// 导出唯一名称。公共库会自动导出自己的 Cargo 版本。
-#[unsafe(no_mangle)]
-pub extern "C" fn get_strategy_name() -> BytesRef<'static> {
-    strategy_name(&策略)
 }
 
 /// 将静态策略实例和公开的 Trait 方法绑定到 C 接口。
