@@ -80,7 +80,7 @@ pub enum Phase {
     Halted,
 }
 
-/// 报价变化时推送。未成交价及空档为零，竞价买卖一档为虚拟价量。
+/// 主动查询的只读十档。未成交价及空档为零，竞价买卖一档为虚拟价量。
 #[repr(C)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct OrderBookView {
@@ -109,5 +109,99 @@ impl OrderBookView {
     pub fn indicative_price(&self) -> Option<i64> {
         matches!(self.phase, Phase::OpeningAuction | Phase::ClosingAuction)
             .then_some(self.bids[0].price)
+    }
+}
+
+/// 当前事件的只读盘口查询入口，只能读取合成十档，没有交易、资金、挂载等权限。
+#[repr(C)]
+pub struct BookSource<'a> {
+    handle: *const std::ffi::c_void,
+    read: unsafe extern "C" fn(*const std::ffi::c_void) -> *const OrderBookView,
+    lifetime: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> BookSource<'a> {
+    /// 将独立的盘口借用和宿主查询函数绑定到当前事件。
+    /// # Safety
+    /// read 必须按 T 解释句柄。它只能返回空指针或在借用期内地址稳定的只读十档。
+    pub unsafe fn new<T>(
+        source: &'a T,
+        read: unsafe extern "C" fn(*const std::ffi::c_void) -> *const OrderBookView,
+    ) -> Self {
+        Self {
+            handle: std::ptr::from_ref(source).cast(),
+            read,
+            lifetime: std::marker::PhantomData,
+        }
+    }
+
+    /// 只向创建本句柄的宿主读取十档，返回引用不超过当前事件的借用期。
+    #[inline]
+    fn view(&self) -> Option<&OrderBookView> {
+        // SAFETY: 构造器将来源、查询函数和可用期绑定在一起。
+        unsafe { (self.read)(self.handle).as_ref() }
+    }
+}
+
+/// 新增委托。通过 row 查看原行字段，通过 orderbook() 查看当前合成盘口。
+#[repr(C)]
+pub struct Order<'a> {
+    /// 交易所委托号、买卖方向、委托价格和委托数量，直接借用原始字段。
+    pub row: &'a OrderRow<'a>,
+    book: Option<&'a BookSource<'a>>,
+}
+
+impl<'a> Order<'a> {
+    /// 关联新增委托与本次事件的盘口，未建簿时传入 None。
+    pub fn new(row: &'a OrderRow<'a>, book: Option<&'a BookSource<'a>>) -> Self {
+        Self { row, book }
+    }
+
+    /// 借用委托处理后的十档、交易阶段和累计价量。未开启合成时返回 None。
+    #[inline]
+    pub fn orderbook(&self) -> Option<&OrderBookView> {
+        self.book.and_then(BookSource::view)
+    }
+}
+
+/// 市场逐笔成交。通过 row 查看原行字段，通过 orderbook() 查看当前合成盘口。
+#[repr(C)]
+pub struct Trade<'a> {
+    /// 成交编号、买卖母单号、成交价格和成交数量，直接借用原始字段。
+    pub row: &'a TradeRow<'a>,
+    book: Option<&'a BookSource<'a>>,
+}
+
+impl<'a> Trade<'a> {
+    /// 关联市场逐笔成交与本次事件的盘口，未建簿时传入 None。
+    pub fn new(row: &'a TradeRow<'a>, book: Option<&'a BookSource<'a>>) -> Self {
+        Self { row, book }
+    }
+
+    /// 借用该笔成交处理后的十档、交易阶段和累计价量。未开启合成时返回 None。
+    #[inline]
+    pub fn orderbook(&self) -> Option<&OrderBookView> {
+        self.book.and_then(BookSource::view)
+    }
+}
+
+/// 沪深市场撤单。通过 row 查看原行字段，通过 orderbook() 查看当前合成盘口。
+#[repr(C)]
+pub struct Cancel<'a> {
+    /// 被撤母单号、撤单方向、价格和本次撤销数量，直接借用原始字段。
+    pub row: &'a CancelRow<'a>,
+    book: Option<&'a BookSource<'a>>,
+}
+
+impl<'a> Cancel<'a> {
+    /// 关联沪深市场撤单与本次事件的盘口，未建簿时传入 None。
+    pub fn new(row: &'a CancelRow<'a>, book: Option<&'a BookSource<'a>>) -> Self {
+        Self { row, book }
+    }
+
+    /// 借用撤单处理后的十档、交易阶段和累计价量。未开启合成时返回 None。
+    #[inline]
+    pub fn orderbook(&self) -> Option<&OrderBookView> {
+        self.book.and_then(BookSource::view)
     }
 }

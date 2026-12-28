@@ -1,35 +1,5 @@
 //! 策略只实现需要的回调。跨库传输由 abi 模块处理，Rust trait 对象不跨过动态库边界。
 use crate::{R, abi::Context, market::*, rows::*, trade::*};
-use std::ops::Deref;
-
-/// 用两个借用把已切列的原行和同一事件的上下文关联起来，不复制 CSV 或委托簿。
-pub struct Tick<'a, T> {
-    pub(crate) row: &'a T,
-    pub(crate) ctx: &'a Context<'a>,
-}
-
-/// 新增委托，可直接访问 order_id、order_price 等原行字段。
-pub type Order<'a> = Tick<'a, OrderRow<'a>>;
-/// 市场成交，可直接访问 trade_price、trade_qty 等原行字段。
-pub type Trade<'a> = Tick<'a, TradeRow<'a>>;
-/// 市场撤单，统一沪深母单号和方向，仍借用原始字段。
-pub type Cancel<'a> = Tick<'a, CancelRow<'a>>;
-
-impl<T> Deref for Tick<'_, T> {
-    type Target = T;
-    /// 原行始终由读取线程持有，只在当前回调内借用。
-    fn deref(&self) -> &T {
-        self.row
-    }
-}
-
-impl<T> Tick<'_, T> {
-    /// 返回本条逐笔更新后的合成盘口。未开启合成或不支持此证券时返回 None。
-    #[inline]
-    pub fn orderbook(&self) -> Option<&OrderBookView> {
-        self.ctx.orderbook()
-    }
-}
 
 /// 同一个策略可同时处理多只股票，同一证券的所有回调在同一线程内串行执行。
 /// 只需定义唯一名称，其他方法默认成功返回。回调中不要保存行情或上下文的地址。
@@ -62,7 +32,7 @@ pub trait Strategy: Sync + 'static {
         Ok(())
     }
 
-    /// 个股结算和撤余结束，此时可以读取最终盘口。
+    /// 个股结算和撤余结束，可汇总当前证券对应的策略统计。
     fn on_symbol_end(&self, _ctx: &Context<'_>) -> R {
         Ok(())
     }

@@ -23,7 +23,6 @@ fn default_callbacks() -> R {
     assert_eq!(strategy_name(&Sample).as_bytes(), "接口样本".as_bytes());
     // 模拟没有开启盘口、没有交易会话的宿主。
     let host = HostApi {
-        orderbook: no_book,
         submit: no_order,
         cancel: no_cancel,
         order: no_query,
@@ -42,9 +41,11 @@ fn default_callbacks() -> R {
     // SAFETY: 测试函数不使用句柄，所有借用均在本测试作用域中。
     unsafe {
         let ctx = Context::new(&host, std::ptr::null(), event, raw, &[]);
-        assert!(ctx.orderbook().is_none());
+        let order = Order::new(&row, None);
+        assert!(order.orderbook().is_none());
+        assert!(std::ptr::eq(order.row, &row));
         assert_eq!((api.lifecycle)(api.instance, &ctx, Lifecycle::Init), 0);
-        assert_eq!((api.market.on_order)(api.instance, &ctx, &row), 0);
+        assert_eq!((api.market.on_order)(api.instance, &ctx, &order), 0);
         assert_eq!(
             (api.trade.on_account)(api.instance, &ctx, &Account::default()),
             0
@@ -54,10 +55,6 @@ fn default_callbacks() -> R {
 }
 
 use std::ffi::c_void;
-/// 关闭盘口时宿主返回空指针。
-unsafe extern "C" fn no_book(_: *const c_void) -> *const OrderBookView {
-    std::ptr::null()
-}
 /// 模拟没有报单通道。
 unsafe extern "C" fn no_order(_: *const c_void, _: &OrderRequest) -> u64 {
     0

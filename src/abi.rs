@@ -5,7 +5,6 @@ use std::{ffi::c_void, mem::MaybeUninit};
 /// 传入的句柄和订单归属由宿主决定，策略无法指定其他策略名称。
 #[repr(C)]
 pub struct HostApi {
-    pub orderbook: unsafe extern "C" fn(*const c_void) -> *const OrderBookView,
     pub submit: unsafe extern "C" fn(*const c_void, &OrderRequest) -> u64,
     pub cancel: unsafe extern "C" fn(*const c_void, u64) -> bool,
     pub order: unsafe extern "C" fn(*const c_void, u64, *mut OrderUpdate) -> bool,
@@ -41,7 +40,7 @@ pub struct Context<'a> {
 impl<'a> Context<'a> {
     /// # Safety
     /// handle 及函数表须在整个借用期有效。返回 true 的查询必须已初始化输出。
-    /// orderbook 返回空指针或至少在本次回调期间有效的只读盘口。所有函数必须同步消费借用。
+    /// 所有函数必须同步消费借用，不能跨回调保留句柄。
     pub unsafe fn new(
         host: &'a HostApi,
         handle: *const c_void,
@@ -72,12 +71,6 @@ impl<'a> Context<'a> {
         let mut out = MaybeUninit::uninit();
         // SAFETY: 只有宿主已写入完整对象时才读取，遵守 new 的契约。
         call(out.as_mut_ptr()).then(|| unsafe { out.assume_init() })
-    }
-    /// 向宿主按需查询当前证券盘口，未合成时返回空。
-    #[inline]
-    pub fn orderbook(&self) -> Option<&OrderBookView> {
-        // SAFETY: 宿主在本条事件的所有同步调用结束前保持盘口不变。
-        unsafe { (self.host.orderbook)(self.handle).as_ref() }
     }
     /// 按当前交易通道提交委托，返回宿主订单号。
     pub fn submit_order(&self, request: &OrderRequest) -> R<u64> {
@@ -140,7 +133,7 @@ pub enum Lifecycle {
     DayStart,
     /// 本证券首条行情前初始化个股状态，其他股票可能同时进入。
     SymbolStart,
-    /// 个股结算和撤余结束，此时可以读取最终盘口。
+    /// 个股结算和撤余结束，可汇总当前证券对应的策略统计。
     SymbolEnd,
     /// 当天所有证券都处理完毕，可以汇总当日数据。
     DayEnd,
@@ -152,13 +145,12 @@ pub enum Lifecycle {
     Unload,
 }
 
-/// 原始行情借用期不超过本次同步回调。盘口通过 Context 向同一工作线程按需借用。
+/// 逐笔参数只借用明确的行字段和盘口查询入口。Context 独立提供事件信息及交易能力。
 #[repr(C)]
 pub struct MarketCallbacks {
-    pub on_order: for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a OrderRow<'a>) -> i32,
-    pub on_trade: for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a TradeRow<'a>) -> i32,
-    pub on_cancel:
-        for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a CancelRow<'a>) -> i32,
+    pub on_order: for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a Order<'a>) -> i32,
+    pub on_trade: for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a Trade<'a>) -> i32,
+    pub on_cancel: for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a Cancel<'a>) -> i32,
     pub on_quote: for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a QuoteRow<'a>) -> i32,
 }
 
@@ -278,27 +270,27 @@ unsafe extern "C" fn lifecycle<S: Strategy>(
 unsafe extern "C" fn on_order<'a, S: Strategy>(
     instance: Instance,
     ctx: &'a Context<'a>,
-    row: &'a OrderRow<'a>,
+    row: &'a Order<'a>,
 ) -> i32 {
-    unsafe { invoke::<S>(instance, |s| s.on_order(ctx, &Tick { row, ctx })) }
+    unsafe { invoke::<S>(instance, |s| s.on_order(ctx, row)) }
 }
 
 /// 市场逐笔成交。按需用 trade.orderbook() 查看当前盘口。
 unsafe extern "C" fn on_trade<'a, S: Strategy>(
     instance: Instance,
     ctx: &'a Context<'a>,
-    row: &'a TradeRow<'a>,
+    row: &'a Trade<'a>,
 ) -> i32 {
-    unsafe { invoke::<S>(instance, |s| s.on_trade(ctx, &Tick { row, ctx })) }
+    unsafe { invoke::<S>(instance, |s| s.on_trade(ctx, row)) }
 }
 
 /// 沪市 D 和深市 C 均从这里接收，cancel.orderbook() 已反映撤单后的余量。
 unsafe extern "C" fn on_cancel<'a, S: Strategy>(
     instance: Instance,
     ctx: &'a Context<'a>,
-    row: &'a CancelRow<'a>,
+    row: &'a Cancel<'a>,
 ) -> i32 {
-    unsafe { invoke::<S>(instance, |s| s.on_cancel(ctx, &Tick { row, ctx })) }
+    unsafe { invoke::<S>(instance, |s| s.on_cancel(ctx, row)) }
 }
 
 /// 行情快照直接借用原行，不替代逐笔合成的盘口。
