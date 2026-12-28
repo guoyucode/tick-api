@@ -34,6 +34,12 @@ impl 盘口演示 {
     fn 可报单(&self, ctx: &Context<'_>) -> bool {
         !已尝试.get() && (93_000_000..113_000_000).contains(&ctx.event.time)
     }
+
+    /// 同一策略的多只股票共享资金。每股只检查一次，实际可用余额仍以宿主受理时为准。
+    fn 资金足够(&self, ctx: &Context<'_>, 价格: i64) -> R<bool> {
+        let 资金 = ctx.get_account().ok_or("未取得资金")?;
+        Ok(资金.available >= 价格.saturating_mul(self.买入股数))
+    }
 }
 
 impl Strategy for 盘口演示 {
@@ -107,6 +113,10 @@ impl Strategy for 盘口演示 {
         let 结果 = if 持仓.available > 0 && ob.bids[0].price > 0 {
             ctx.sell(ob.bids[0].price, 持仓.available)
         } else if 持仓.qty == 0 && ob.asks[0].price > 0 {
+            if !self.资金足够(ctx, ob.asks[0].price)? {
+                已尝试.set(true);
+                return Ok(());
+            }
             ctx.buy(ob.asks[0].price, self.买入股数)
         } else {
             return Ok(());
@@ -127,8 +137,7 @@ impl Strategy for 盘口演示 {
             return Ok(());
         }
         已尝试.set(true);
-        let 资金 = ctx.get_account().ok_or("未取得资金")?;
-        if 资金.available < price.saturating_mul(self.买入股数) {
+        if !self.资金足够(ctx, price)? {
             return Ok(());
         }
         let 请求 = OrderRequest {

@@ -4,7 +4,7 @@
 
 ## 编译示例
 
-[示例策略](strategy-example/src/lib.rs) 是本仓库的独立动态库子项目。在 tick-api 根目录运行 `cargo build --release -p strategy-example`，Windows 生成 `target/release/strategy_example.dll`，Linux 生成 `target/release/libstrategy_example.so`。在同级 tick-backtest 目录中可执行以下命令。
+[示例策略](strategy-example/src/strategy.rs) 是本仓库的独立动态库子项目，[lib.rs](strategy-example/src/lib.rs) 只保留动态库入口。在 tick-api 根目录运行 `cargo build --release -p strategy-example`，Windows 生成 `target/release/strategy_example.dll`，Linux 生成 `target/release/libstrategy_example.so`。在同级 tick-backtest 目录中可执行以下命令。
 
 ```powershell
 cargo run --release -- 20260105 600000.SH 000001.SZ --strategy ../tick-api/target/release/strategy_example.dll
@@ -118,4 +118,4 @@ pub extern "C" fn strategy_plugin() -> PluginApi {
 - 在个股交易会话中用 `ctx.buy(price, qty)`、`ctx.sell(price, qty)` 或 `ctx.submit_order(&request)` 提交限价委托。使用返回的订单号调用 `ctx.cancel_order(id)` 和 `ctx.get_order(id)`。持仓和资金分别调用 `ctx.get_position()`、`ctx.get_account()`。全局钩子没有个股会话。
 - 首次调用顺序为 on_load → on_mount（空数据）→ on_init。交易日由 on_day_start 与 on_day_end 包围，个股由 on_symbol_start 与 on_symbol_end 包围。更新发生在股票之间，不会重放已经执行的日初钩子。
 - 更新顺序为新库 on_load → 旧库 on_reload_before → 新库 on_mount → 新库 on_reload_after → 旧库 on_unload。旧库用 `ctx.save_state(bytes)?` 交给宿主一份字节副本。新库在 on_mount 中从 `ctx.mounted_data()` 读取并恢复。不要传裸指针或容器内存。格式由同名策略约定。挂载失败时宿主继续使用旧库，保存时应保留原状态。
-- on_unload 返回前须停止并等待策略创建的后台线程。动态库与宿主同进程运行，只加载可信代码。完整策略见 [strategy-example](strategy-example/src/lib.rs)。
+- on_unload 返回前须停止并等待策略创建的后台线程。动态库与宿主同进程运行，只加载可信代码。完整策略见 [strategy-example](strategy-example/src/strategy.rs)。
