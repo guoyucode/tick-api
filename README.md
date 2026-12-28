@@ -14,47 +14,85 @@ crate-type = ["cdylib"]
 tick-api = { path = "../tick-api" }
 ```
 
-在 src/lib.rs 中只注册需要的函数。只有策略名称必填，在同一进程中必须唯一。分组按 lifecycle、market、trade 顺序填写，任一组均可省略。
+在 src/lib.rs 中定义策略结构体，实现 [Strategy](src/strategy.rs)。只需实现唯一的 `get_strategy_name` 和需要的回调，其他回调默认返回 `Ok(())`。两个公开的 C 入口放在文件末尾。宿主和动态库应使用同一版本的 tick-api，旧版动态库需要重新编译。
 
 ```rust
 use tick_api::prelude::*;
 
-/// 仅在买单到达时转换数量，其他字段不做数值转换。
-fn inspect_order(ctx: &Context<'_>, row: &OrderRow<'_>) -> R {
-    if row.order_code.as_bytes() == b"B" && row.order_qty.to_value()? >= 1_000_000 {
-        // 需要时主动获取当前股票的合成十档。未启用盘口时返回 None。
-        let _book = ctx.orderbook();
+struct 盘口观察;
+static 策略: 盘口观察 = 盘口观察;
+
+impl Strategy for 盘口观察 {
+    /// 同一宿主内唯一，热更新前后保持不变。
+    fn get_strategy_name(&self) -> &'static str {
+        "盘口观察"
     }
-    Ok(())
+
+    /// 从委托借用原字段，仅在大额买单时读取当前买一。
+    fn on_order(&self, _ctx: &Context<'_>, order: &Order<'_>) -> R {
+        if order.row.order_code.as_bytes() == b"B"
+            && order.row.order_qty.to_value()? >= 1_000_000
+            && let Some(book) = order.orderbook()
+        {
+            let _best_bid = book.bids[0];
+        }
+        Ok(())
+    }
+
+    /// 市场成交按原始价格和数量读取，盘口已包含当前逐笔的影响。
+    fn on_trade(&self, _ctx: &Context<'_>, trade: &Trade<'_>) -> R {
+        let _price = trade.row.trade_price.to_value()?;
+        let _volume = trade.orderbook().map(|book| book.total_volume);
+        Ok(())
+    }
+
+    /// 分别从上下文读取交易时间、从撤单读取母单号和撤单后的十档。
+    fn on_cancel(&self, ctx: &Context<'_>, cancel: &Cancel<'_>) -> R {
+        let _time = ctx.event.time;
+        let _order_id = cancel.row.order_id.or_zero()?;
+        let _qty = cancel.row.qty.to_value()?;
+        if let Some(book) = cancel.orderbook() {
+            let _best_ask = book.asks[0];
+        }
+        Ok(())
+    }
 }
 
-/// 被动接收每次盘口变化，直接使用已经合成的数值。
-fn inspect_book(ctx: &Context<'_>, book: &OrderBookView) -> R {
-    let _best_bid = (ctx.event.symbol, book.bids[0].price, book.bids[0].qty);
-    Ok(())
+/// 公开策略名称，供宿主检查唯一性。
+#[unsafe(no_mangle)]
+pub extern "C" fn get_strategy_name() -> BytesRef<'static> {
+    strategy_name(&策略)
 }
 
-tick_api::export_strategy! {
-    name: "盘口观察",
-    market: { on_order: inspect_order, on_orderbook: inspect_book },
+/// 让公共库把策略的 Trait 实现与这个实例绑定。
+#[unsafe(no_mangle)]
+pub extern "C" fn tick_plugin() -> PluginApi {
+    PluginApi::new(&策略)
 }
 ```
 
+## 上下文和逐笔数据
+
+每次回调只有一个 [Context](src/abi.rs)。`ctx.event` 提供当前股票、日期、时间和事件号，`ctx.raw` 提供对应的原始行情字节，`ctx` 的其他方法用于交易和状态交接。
+
+[Order、Trade、Cancel](src/market.rs) 各自有一个公开的 `row` 字段，直接借用对应的原行。三种结构都提供 `orderbook() -> Option<&OrderBookView>`。它们只持有原行和只读盘口的查询入口，不持有交易上下文。
+
+开启合成后，宿主在每条逐笔到达时就更新订单簿，随后执行回调。首次查询只从当前簿提取十档、阶段和累计价量，无需回读或积累逐笔。当前事件内的多次调用和不同策略共享同一份只读视图。下一条事件重新取值，不跨回调保存盘口引用。关闭合成或证券不支持时返回 `None`。未查询时不构造十档，也没有单独的盘口回调。
+
 ## 回调约定
 
-- [导出宏](src/macros.rs) 提供三个 C 符号。宿主先取 `get_api_version()` 和 `get_strategy_name()`，校验后用 `tick_plugin()` 读取函数表。Rust 直接调用 `tick_api::get_api_version()` 也能取得同一版本。策略自己的包版本不参与判断。
-- [生命周期](src/abi.rs) 使用 `fn(&Context<'_>) -> R`。行情和交易回报增加第二个参数，为下表的结构引用。未注册项为空。宏将成功、业务错误、可捕获的 panic 分别转换为 0、−1、−2。不得让异常越过动态库边界。
+- [C 接口](src/abi.rs) 自动公开 `get_api_version()`，值来自 tick-api 的 Cargo 版本。宿主校验版本与策略名称后调用 `tick_plugin()` 读取函数表，调用策略无需读取策略项目源码。
+- 生命周期方法接收 `&self, ctx: &Context<'_>`。行情与交易方法另接收下表列出的类型引用，均返回 `R`。默认方法也会被调用。公共库将成功、业务错误、可捕获的 panic 分别转换为 0、−1、−2。不得让异常越过动态库边界。
 - 同一处理器可同时接收多只股票。上下文和行情字段仅在同步回调期间有效，不保存地址或交给后台线程。跨回调保存已转换的整数、股票代码或自行复制的内容。共享统计需要同步。各股票的 `ctx.event.seq` 独立递增，不能据此推断跨股票时序。
 - `ctx.event.date` 为 YYYYMMDD，`ctx.event.time` 为 HHMMSSmmm。原始行情和市场撤单可用 `ctx.raw.as_bytes()` 借用 CSV 行。证券代码直接取值，其余原始字段用 `.as_bytes()` 或 `.to_value()?`。参见 [字段类型与样本](src/rows.rs)。
 - [合成盘口](src/market.rs) 和 [交易回报](src/trade.rs) 使用已计算的值。价格与账户金额以万分之一元计，数量为股，空档为零。盘口总成交额用 `total_amount()` 还原为 i128。原始 CSV 中的金额沿用文件单位。
 
 | 分组 | 回调 | 参数 | 含义 |
 |---|---|---|---|
-| market | on_order | OrderRow | 市场新增委托 |
-| market | on_trade | TradeRow | 市场逐笔成交 |
-| market | on_cancel | CancelRow | 沪市 D、深市 C，方向为 ASCII B 或 S |
+| market | on_order | Order | 市场新增委托 |
+| market | on_trade | Trade | 市场逐笔成交 |
+| market | on_cancel | Cancel | 沪市 D、深市 C，方向为 ASCII B 或 S |
 | market | on_quote | QuoteRow | 原始行情快照 |
-| market | on_orderbook | OrderBookView | 当前合成十档和成交统计 |
 | trade | on_order_update | OrderUpdate | 策略委托状态和累计成交数 |
 | trade | on_execution | Execution | 策略本次成交 |
 | trade | on_cancel_update | CancelUpdate | 策略撤单成功的数量 |
