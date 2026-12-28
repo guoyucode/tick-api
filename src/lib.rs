@@ -9,9 +9,16 @@ pub const fn get_api_version() -> &'static str {
 }
 
 pub mod abi;
-mod macros;
 pub mod market;
+pub mod strategy;
 pub mod trade;
 pub mod prelude {
-    pub use crate::{R, abi::Context, market::*, rows::*, trade::*};
+    pub use crate::{
+        R,
+        abi::{Context, PluginApi, strategy_name},
+        market::*,
+        rows::*,
+        strategy::*,
+        trade::*,
+    };
 }

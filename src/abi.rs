@@ -1,11 +1,11 @@
 //! 两张函数表。引用仅在同步调用中有效，所有跨库的内存由创建方释放。
-use crate::{R, market::*, rows::*, trade::*};
+use crate::{R, market::*, rows::*, strategy::*, trade::*};
 use std::{ffi::c_void, mem::MaybeUninit};
 
 /// 传入的句柄和订单归属由宿主决定，策略无法指定其他策略名称。
 #[repr(C)]
 pub struct HostApi {
-    pub orderbook: unsafe extern "C" fn(*const c_void, *mut OrderBookView) -> bool,
+    pub orderbook: unsafe extern "C" fn(*const c_void) -> *const OrderBookView,
     pub submit: unsafe extern "C" fn(*const c_void, &OrderRequest) -> u64,
     pub cancel: unsafe extern "C" fn(*const c_void, u64) -> bool,
     pub order: unsafe extern "C" fn(*const c_void, u64, *mut OrderUpdate) -> bool,
@@ -23,7 +23,7 @@ pub struct Event {
     pub time: u32,
     /// 全局生命周期没有股票，数字部分为 0。
     pub symbol: Symbol,
-    /// 当日单股本地事件号，同一原始消息与盘口共用一个序号。
+    /// 当日单股本地事件号，同一笔行情与对应交易回报共用序号。
     pub seq: u64,
 }
 
@@ -31,7 +31,7 @@ pub struct Event {
 #[repr(C)]
 pub struct Context<'a> {
     pub event: Event,
-    /// 只有原始行情和市场撤单回调携带 CSV 字节，盘口与交易回报收到空切片。
+    /// 只有原始行情和市场撤单回调携带 CSV 字节，生命周期与交易回报收到空切片。
     pub raw: BytesRef<'a>,
     host: &'a HostApi,
     handle: *const c_void,
@@ -41,7 +41,7 @@ pub struct Context<'a> {
 impl<'a> Context<'a> {
     /// # Safety
     /// handle 及函数表须在整个借用期有效。返回 true 的查询必须已初始化输出。
-    /// 所有函数必须同步消费借用数据，不得把异常抛过边界。
+    /// orderbook 返回空指针或至少在本次回调期间有效的只读盘口。所有函数必须同步消费借用。
     pub unsafe fn new(
         host: &'a HostApi,
         handle: *const c_void,
@@ -74,8 +74,10 @@ impl<'a> Context<'a> {
         call(out.as_mut_ptr()).then(|| unsafe { out.assume_init() })
     }
     /// 向宿主按需查询当前证券盘口，未合成时返回空。
-    pub fn orderbook(&self) -> Option<OrderBookView> {
-        self.read(|out| unsafe { (self.host.orderbook)(self.handle, out) })
+    #[inline]
+    pub fn orderbook(&self) -> Option<&OrderBookView> {
+        // SAFETY: 宿主在本条事件的所有同步调用结束前保持盘口不变。
+        unsafe { (self.host.orderbook)(self.handle).as_ref() }
     }
     /// 按当前交易通道提交委托，返回宿主订单号。
     pub fn submit_order(&self, request: &OrderRequest) -> R<u64> {
@@ -124,87 +126,123 @@ impl<'a> Context<'a> {
     }
 }
 
-// 每个函数均可缺省，宿主只读取已注册的槽位。Rust Result 只在本库内部使用。
-#[allow(non_camel_case_types)]
-#[doc(hidden)]
-pub mod args {
-    use super::*;
-    pub type on_order<'a> = OrderRow<'a>;
-    pub type on_trade<'a> = TradeRow<'a>;
-    pub type on_cancel<'a> = CancelRow<'a>;
-    pub type on_quote<'a> = QuoteRow<'a>;
-    pub type on_orderbook<'a> = OrderBookView;
-    pub type on_order_update<'a> = OrderUpdate;
-    pub type on_execution<'a> = Execution;
-    pub type on_cancel_update<'a> = CancelUpdate;
-    pub type on_position<'a> = Position;
-    pub type on_account<'a> = Account;
-    pub type on_trade_error<'a> = TradeError;
+/// 生命周期由普通枚举区分，宿主和策略共用这一套顺序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Lifecycle {
+    /// 首次加载以及每次加载候选库时准备资源。
+    Load,
+    /// 读取旧库传入的状态。首次挂载没有数据，返回错误会拒绝本次更新。
+    Mount,
+    /// 初次挂载成功后执行一次初始化，热更新不重复执行。
+    Init,
+    /// 交易日开始，当前日期见 ctx.event.date。
+    DayStart,
+    /// 本证券首条行情前初始化个股状态，其他股票可能同时进入。
+    SymbolStart,
+    /// 个股结算和撤余结束，此时可以读取最终盘口。
+    SymbolEnd,
+    /// 当天所有证券都处理完毕，可以汇总当日数据。
+    DayEnd,
+    /// 更新前用 ctx.save_state 保存数据，旧实例应保留回退所需状态。
+    ReloadBefore,
+    /// 新实例挂载成功后恢复工作，失败则沿用旧库。
+    ReloadAfter,
+    /// 卸载前停止策略启动的任务并等待其退出。
+    Unload,
 }
 
-macro_rules! callbacks {
-    ($group:ident, $($field:ident),+) => {
-        #[repr(C)]
-        #[derive(Default,Clone,Copy)]
-        pub struct $group {
-            $(pub $field: Option<for<'a> unsafe extern "C" fn(&'a Context<'a>, &'a args::$field<'a>)->i32>,)+
-        }
-    };
-}
-
-callbacks!(
-    MarketCallbacks,
-    on_order,
-    on_trade,
-    on_cancel,
-    on_quote,
-    on_orderbook
-);
-callbacks!(
-    TradeCallbacks,
-    on_order_update,
-    on_execution,
-    on_cancel_update,
-    on_position,
-    on_account,
-    on_trade_error
-);
-
-pub type Hook = unsafe extern "C" fn(&Context<'_>) -> i32;
-/// 可选生命周期钩子。个股起止在工作线程触发，加载、交易日起止和更新在个股回调之外进行。
+/// 原始行情借用期不超过本次同步回调。盘口通过 Context 向同一工作线程按需借用。
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
-pub struct Lifecycle {
-    pub on_load: Option<Hook>,
-    pub on_mount: Option<Hook>,
-    pub on_init: Option<Hook>,
-    pub on_day_start: Option<Hook>,
-    pub on_symbol_start: Option<Hook>,
-    pub on_symbol_end: Option<Hook>,
-    pub on_day_end: Option<Hook>,
-    pub on_reload_before: Option<Hook>,
-    pub on_reload_after: Option<Hook>,
-    pub on_unload: Option<Hook>,
+pub struct MarketCallbacks {
+    pub on_order: for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a OrderRow<'a>) -> i32,
+    pub on_trade: for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a TradeRow<'a>) -> i32,
+    pub on_cancel:
+        for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a CancelRow<'a>) -> i32,
+    pub on_quote: for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a QuoteRow<'a>) -> i32,
 }
 
-/// 策略导出的函数表。未注册的字段为空，宿主跳过对应调用。
+/// 交易回报单独成组，避免把策略本身的委托和市场逐笔混用。
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+pub struct TradeCallbacks {
+    pub on_order_update: unsafe extern "C" fn(Instance, &Context<'_>, &OrderUpdate) -> i32,
+    pub on_execution: unsafe extern "C" fn(Instance, &Context<'_>, &Execution) -> i32,
+    pub on_cancel_update: unsafe extern "C" fn(Instance, &Context<'_>, &CancelUpdate) -> i32,
+    pub on_position: unsafe extern "C" fn(Instance, &Context<'_>, &Position) -> i32,
+    pub on_account: unsafe extern "C" fn(Instance, &Context<'_>, &Account) -> i32,
+    pub on_trade_error: unsafe extern "C" fn(Instance, &Context<'_>, &TradeError) -> i32,
+}
+
+/// 只由对应 DLL 的适配函数还原，宿主不得解引用或自行释放。
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct Instance(*const c_void);
+
+// SAFETY: 只能从静态、可共享的策略创建句柄。访问必须使用同一动态库的函数表且库仍存活。
+unsafe impl Sync for Instance {}
+unsafe impl Send for Instance {}
+
+/// 所有回调均有实现。函数表只在加载时按值交接，逐笔调用共享不可变引用。
+#[repr(C)]
 pub struct PluginApi {
+    pub instance: Instance,
+    pub lifecycle: unsafe extern "C" fn(Instance, &Context<'_>, Lifecycle) -> i32,
     pub market: MarketCallbacks,
     pub trade: TradeCallbacks,
-    pub lifecycle: Lifecycle,
 }
 
-/// 版本、名称在读取函数表之前获取，返回值只能在 DLL 存活时访问。
-pub type TextFn = unsafe extern "C" fn() -> BytesRef<'static>;
-pub type EntryFn = unsafe extern "C" fn() -> *const PluginApi;
+impl PluginApi {
+    /// 函数与实例在同一个泛型构造器里绑定，调用方无须编写注册宏或传递 Rust 虚表。
+    pub fn new<S: Strategy>(strategy: &'static S) -> Self {
+        Self {
+            instance: Instance(std::ptr::from_ref(strategy).cast()),
+            lifecycle: lifecycle::<S>,
+            market: MarketCallbacks {
+                on_order: on_order::<S>,
+                on_trade: on_trade::<S>,
+                on_cancel: on_cancel::<S>,
+                on_quote: on_quote::<S>,
+            },
+            trade: TradeCallbacks {
+                on_order_update: on_order_update::<S>,
+                on_execution: on_execution::<S>,
+                on_cancel_update: on_cancel_update::<S>,
+                on_position: on_position::<S>,
+                on_account: on_account::<S>,
+                on_trade_error: on_trade_error::<S>,
+            },
+        }
+    }
+}
 
-/// 将 DLL 的错误和可展开的 panic 截在本侧。宿主函数表也要在本侧捕获 panic。
-#[doc(hidden)]
-pub fn invoke(f: impl FnOnce() -> R) -> i32 {
+/// 宿主先读版本和名称，确认版本一致后才按该版本的布局调用 tick_plugin。
+pub type TextFn = unsafe extern "C" fn() -> BytesRef<'static>;
+pub type EntryFn = unsafe extern "C" fn() -> PluginApi;
+
+/// 所有策略自动导出公共库版本，不能被策略自己的包版本覆盖。
+#[unsafe(export_name = "get_api_version")]
+pub extern "C" fn api_version() -> BytesRef<'static> {
+    BytesRef::new(crate::get_api_version().as_bytes())
+}
+
+/// 将名称借给宿主立即复制。名称获取异常时返回空值，加载器会拒绝该库。
+pub fn strategy_name<S: Strategy>(strategy: &'static S) -> BytesRef<'static> {
+    let name = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        strategy.get_strategy_name()
+    }))
+    .unwrap_or_default();
+    BytesRef::new(name.as_bytes())
+}
+
+/// 只在动态库内恢复具体类型，返回值和 panic 都在本侧转换为状态码。
+/// # Safety
+/// 句柄和回调必须来自同一次 PluginApi::new，且该动态库还在运行。
+#[inline]
+unsafe fn invoke<S: Strategy>(instance: Instance, f: impl FnOnce(&S) -> R) -> i32 {
+    // SAFETY: 宿主把同一份函数表的静态共享实例原样传回。
+    let strategy = unsafe { &*instance.0.cast::<S>() };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Err(e) = f() {
+        if let Err(e) = f(strategy) {
             eprintln!("策略回调出错 {e}");
             -1
         } else {
@@ -212,4 +250,116 @@ pub fn invoke(f: impl FnOnce() -> R) -> i32 {
         }
     }))
     .unwrap_or(-2)
+}
+
+/// 生命周期只在个股起止、交易日边界和动态库交接时分派。
+unsafe extern "C" fn lifecycle<S: Strategy>(
+    instance: Instance,
+    ctx: &Context<'_>,
+    stage: Lifecycle,
+) -> i32 {
+    unsafe {
+        invoke::<S>(instance, |s| match stage {
+            Lifecycle::Load => s.on_load(ctx),
+            Lifecycle::Mount => s.on_mount(ctx),
+            Lifecycle::Init => s.on_init(ctx),
+            Lifecycle::DayStart => s.on_day_start(ctx),
+            Lifecycle::SymbolStart => s.on_symbol_start(ctx),
+            Lifecycle::SymbolEnd => s.on_symbol_end(ctx),
+            Lifecycle::DayEnd => s.on_day_end(ctx),
+            Lifecycle::ReloadBefore => s.on_reload_before(ctx),
+            Lifecycle::ReloadAfter => s.on_reload_after(ctx),
+            Lifecycle::Unload => s.on_unload(ctx),
+        })
+    }
+}
+
+/// 市场新增委托。按需用 order.orderbook() 查看更新后的盘口。
+unsafe extern "C" fn on_order<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a OrderRow<'a>,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_order(ctx, &Tick { row, ctx })) }
+}
+
+/// 市场逐笔成交。按需用 trade.orderbook() 查看当前盘口。
+unsafe extern "C" fn on_trade<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a TradeRow<'a>,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_trade(ctx, &Tick { row, ctx })) }
+}
+
+/// 沪市 D 和深市 C 均从这里接收，cancel.orderbook() 已反映撤单后的余量。
+unsafe extern "C" fn on_cancel<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a CancelRow<'a>,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_cancel(ctx, &Tick { row, ctx })) }
+}
+
+/// 行情快照直接借用原行，不替代逐笔合成的盘口。
+unsafe extern "C" fn on_quote<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a QuoteRow<'a>,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_quote(ctx, row)) }
+}
+
+/// 本策略的委托状态变更，含累计成交量。
+unsafe extern "C" fn on_order_update<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a OrderUpdate,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_order_update(ctx, row)) }
+}
+
+/// 本策略单次成交，和市场逐笔成交分开处理。
+unsafe extern "C" fn on_execution<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a Execution,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_execution(ctx, row)) }
+}
+
+/// 本策略成功撤销的剩余数量。
+unsafe extern "C" fn on_cancel_update<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a CancelUpdate,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_cancel_update(ctx, row)) }
+}
+
+/// 当前证券的总持仓与可卖股数。
+unsafe extern "C" fn on_position<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a Position,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_position(ctx, row)) }
+}
+
+/// 本策略的资金变化，单位为万分之一元。
+unsafe extern "C" fn on_account<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a Account,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_account(ctx, row)) }
+}
+
+/// 交易通道拒绝请求时附带宿主订单号与错误码。
+unsafe extern "C" fn on_trade_error<'a, S: Strategy>(
+    instance: Instance,
+    ctx: &'a Context<'a>,
+    row: &'a TradeError,
+) -> i32 {
+    unsafe { invoke::<S>(instance, |s| s.on_trade_error(ctx, row)) }
 }

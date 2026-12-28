@@ -178,7 +178,6 @@ fn field_error(kind: &str, raw: &[u8]) -> Box<dyn std::error::Error + Send + Syn
 }
 
 /// 八位自然日。`"20260105"` 转为 `20260105_u32`，仅检查八位数字，不检查日历。
-
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct DateRef<'a>(BytesRef<'a>);
@@ -199,7 +198,6 @@ impl<'a> DateRef<'a> {
 
 /// 时间按 `HHMMSSmmm` 编码。`"093001020"` 和 `"93001020"` 都转为 `93_001_020_u32`，
 /// 表示 09:30:01.020。校验时、分、秒范围。可用 `format!("{time:09}")` 恢复九位显示。
-
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct TimeRef<'a>(BytesRef<'a>);
@@ -219,7 +217,6 @@ impl<'a> TimeRef<'a> {
 }
 
 /// 委托编号、成交编号或买卖序号。`"1053226"` 转为 `1_053_226_u64`，允许零。
-
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct IdRef<'a>(BytesRef<'a>);
@@ -250,7 +247,6 @@ impl IdRef<'_> {
     }
 }
 /// 原始价格整数。`"114300"` 转为 `114_300_i64`，不自动添加小数点。
-
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct PriceRef<'a>(BytesRef<'a>);
@@ -270,7 +266,6 @@ impl<'a> PriceRef<'a> {
 }
 
 /// 原始数量整数。`"-4291663196"` 转为 `-4_291_663_196_i64`，保留负值。
-
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct QtyRef<'a>(BytesRef<'a>);
@@ -290,7 +285,6 @@ impl<'a> QtyRef<'a> {
 }
 
 /// 原始金额整数。`"5632691456"` 转为 `5_632_691_456_i64`，不按价量重新计算。
-
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct AmountRef<'a>(BytesRef<'a>);
@@ -310,7 +304,6 @@ impl<'a> AmountRef<'a> {
 }
 
 /// 成交笔数或品种数。`"400"` 转为 `400_u64`，负数会返回错误。
-
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct CountRef<'a>(BytesRef<'a>);
@@ -330,7 +323,6 @@ impl<'a> CountRef<'a> {
 }
 
 /// IOPV 或不加权指数的原始整数。`"0"` 转为 `0_i64`，不推断缩放倍数。
-
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct IndexRef<'a>(BytesRef<'a>);
@@ -351,7 +343,6 @@ impl<'a> IndexRef<'a> {
 
 /// 按 UTF-8 借用标志文本。空串 `""`、空格 `" "`、零字节 `"\0"` 和数字字符 `"0"` 原样区分。
 /// 不做 GBK 转码或买卖方向映射。遇到非 UTF-8 字节，可用 `.as_bytes()` 检查。
-
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct FlagRef<'a>(BytesRef<'a>);
