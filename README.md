@@ -30,8 +30,8 @@ impl Strategy for 盘口观察 {
 
     /// 从委托借用原字段，仅在大额买单时读取当前买一。
     fn on_order(&self, _ctx: &Context<'_>, order: &Order<'_>) -> R {
-        if order.row.order_code.as_bytes() == b"B"
-            && order.row.order_qty.to_value()? >= 1_000_000
+        if order.order_code.as_bytes() == b"B"
+            && order.order_qty.to_value()? >= 1_000_000
             && let Some(book) = order.orderbook()
         {
             let _best_bid = book.bids[0];
@@ -41,7 +41,7 @@ impl Strategy for 盘口观察 {
 
     /// 市场成交按原始价格和数量读取，盘口已包含当前逐笔的影响。
     fn on_trade(&self, _ctx: &Context<'_>, trade: &Trade<'_>) -> R {
-        let _price = trade.row.trade_price.to_value()?;
+        let _price = trade.trade_price.to_value()?;
         let _volume = trade.orderbook().map(|book| book.total_volume);
         Ok(())
     }
@@ -49,8 +49,8 @@ impl Strategy for 盘口观察 {
     /// 分别从上下文读取交易时间、从撤单读取母单号和撤单后的十档。
     fn on_cancel(&self, ctx: &Context<'_>, cancel: &Cancel<'_>) -> R {
         let _time = ctx.event.time;
-        let _order_id = cancel.row.order_id.or_zero()?;
-        let _qty = cancel.row.qty.to_value()?;
+        let _order_id = cancel.order_id.or_zero()?;
+        let _qty = cancel.qty.to_value()?;
         if let Some(book) = cancel.orderbook() {
             let _best_ask = book.asks[0];
         }
@@ -75,7 +75,7 @@ pub extern "C" fn tick_plugin() -> PluginApi {
 
 每次回调只有一个 [Context](src/abi.rs)。`ctx.event` 提供当前股票、日期、时间和事件号，`ctx.raw` 提供对应的原始行情字节，`ctx` 的其他方法用于交易和状态交接。
 
-[Order、Trade、Cancel](src/market.rs) 各自有一个公开的 `row` 字段，直接借用对应的原行。三种结构都提供 `orderbook() -> Option<&OrderBookView>`。它们只持有原行和只读盘口的查询入口，不持有交易上下文。
+[Order、Trade、Cancel](src/market.rs) 通过 `Deref` 只读借用对应的原行，可以直接写 `order.order_id`、`trade.trade_price` 和 `cancel.qty`。原有的 `.row` 写法仍然可用。三种结构都提供 `orderbook() -> Option<&OrderBookView>`。它们只持有原行和只读盘口的查询入口，不持有交易上下文。
 
 开启合成后，宿主在每条逐笔到达时就更新订单簿，随后执行回调。首次查询只从当前簿提取十档、阶段和累计价量，无需回读或积累逐笔。当前事件内的多次调用和不同策略共享同一份只读视图。下一条事件重新取值，不跨回调保存盘口引用。关闭合成或证券不支持时返回 `None`。未查询时不构造十档，也没有单独的盘口回调。
 

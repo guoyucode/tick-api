@@ -1,5 +1,6 @@
 //! 逐笔撤销和合成盘口。价格原值为万分之一元，数量为股。
 use crate::rows::*;
+use std::ops::Deref;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -143,12 +144,22 @@ impl<'a> BookSource<'a> {
     }
 }
 
-/// 新增委托。通过 row 查看原行字段，通过 orderbook() 查看当前合成盘口。
+/// 新增委托。直接读取 `order.order_id` 等原行字段，用 `order.orderbook()` 查询盘口。
 #[repr(C)]
 pub struct Order<'a> {
     /// 交易所委托号、买卖方向、委托价格和委托数量，直接借用原始字段。
     pub row: &'a OrderRow<'a>,
     book: Option<&'a BookSource<'a>>,
+}
+
+impl<'a> Deref for Order<'a> {
+    type Target = OrderRow<'a>;
+
+    /// 直接借用原始委托行，访问字段时不复制数据。
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.row
+    }
 }
 
 impl<'a> Order<'a> {
@@ -164,12 +175,22 @@ impl<'a> Order<'a> {
     }
 }
 
-/// 市场逐笔成交。通过 row 查看原行字段，通过 orderbook() 查看当前合成盘口。
+/// 市场逐笔成交。直接读取 `trade.trade_price` 等原行字段，用 `trade.orderbook()` 查询盘口。
 #[repr(C)]
 pub struct Trade<'a> {
     /// 成交编号、买卖母单号、成交价格和成交数量，直接借用原始字段。
     pub row: &'a TradeRow<'a>,
     book: Option<&'a BookSource<'a>>,
+}
+
+impl<'a> Deref for Trade<'a> {
+    type Target = TradeRow<'a>;
+
+    /// 直接借用原始成交行，保留字段的按需转换能力。
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.row
+    }
 }
 
 impl<'a> Trade<'a> {
@@ -185,12 +206,22 @@ impl<'a> Trade<'a> {
     }
 }
 
-/// 沪深市场撤单。通过 row 查看原行字段，通过 orderbook() 查看当前合成盘口。
+/// 沪深市场撤单。直接读取 `cancel.qty` 等撤单字段，用 `cancel.orderbook()` 查询盘口。
 #[repr(C)]
 pub struct Cancel<'a> {
     /// 被撤母单号、撤单方向、价格和本次撤销数量，直接借用原始字段。
     pub row: &'a CancelRow<'a>,
     book: Option<&'a BookSource<'a>>,
+}
+
+impl<'a> Deref for Cancel<'a> {
+    type Target = CancelRow<'a>;
+
+    /// 借用沪深统一的撤单行，母单号和数量仍指向原始字段。
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.row
+    }
 }
 
 impl<'a> Cancel<'a> {

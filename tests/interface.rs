@@ -80,6 +80,32 @@ unsafe extern "C" fn no_save(_: *const c_void, _: BytesRef<'_>) -> bool {
     false
 }
 
+/// 三类回调参数都能直接读字段，也能作为原行引用传给已有函数，不复制行数据。
+#[test]
+fn market_events_deref_to_borrowed_rows() -> R {
+    let order_row = OrderRow::parse(b"600000.SH,600000,20260105,093001000,123,56,A,B,124600,100")?;
+    let order = Order::new(&order_row, None);
+    let borrowed: &OrderRow<'_> = &order;
+    assert!(std::ptr::eq(borrowed, order.row));
+    assert_eq!(order.order_id.to_value()?, 56);
+
+    let trade_row =
+        TradeRow::parse(b"000001.SZ,000001,20260105,093001010,99,0,0,B,114300,100,1,3")?;
+    let trade = Trade::new(&trade_row, None);
+    let borrowed: &TradeRow<'_> = &trade;
+    assert!(std::ptr::eq(borrowed, trade.row));
+    assert_eq!(trade.trade_price.to_value()?, 114300);
+
+    let withdrawal = OrderRow::parse(b"600000.SH,600000,20260105,093001020,124,56,D,B,124600,80")?;
+    let cancel_row = CancelRow::from_sh(&withdrawal).unwrap();
+    let cancel = Cancel::new(&cancel_row, None);
+    let borrowed: &CancelRow<'_> = &cancel;
+    assert!(std::ptr::eq(borrowed, cancel.row));
+    assert_eq!(cancel.qty.to_value()?, 80);
+    assert_eq!(cancel.order_id.to_value()?, order.order_id.to_value()?);
+    Ok(())
+}
+
 // 验证两市撤单借用对应母单不复制。
 #[test]
 fn cancel_identity() -> R {
