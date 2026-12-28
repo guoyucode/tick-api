@@ -22,7 +22,7 @@ crate-type = ["cdylib"]
 tick-api = { path = "../tick-api" }
 ```
 
-在 src/lib.rs 中定义策略结构体，实现 [Strategy](src/strategy.rs)。只需实现唯一的 `get_strategy_name` 和需要的回调，其他回调默认返回 `Ok(())`。策略端只需导出 `tick_plugin()`，名称由策略实例提供。宿主和动态库应使用同一版本的 tick-api，旧版动态库需要重新编译。
+在 src/lib.rs 中定义策略结构体，实现 [Strategy](src/strategy.rs)。只需实现唯一的 `get_strategy_name` 和需要的回调，其他回调默认返回 `Ok(())`。策略端只需导出 `strategy_plugin()`，名称由策略实例提供。宿主和动态库应使用同一版本的 tick-api，旧版动态库需要重新编译。
 
 ```rust
 use tick_api::prelude::*;
@@ -34,6 +34,11 @@ impl Strategy for 盘口观察 {
     /// 同一宿主内唯一，热更新前后保持不变。
     fn get_strategy_name(&self) -> &'static str {
         "盘口观察"
+    }
+
+    /// 可选。独立模拟账户以元为单位，省略此方法默认使用 500_000。
+    fn initial_cash(&self) -> i64 {
+        800_000
     }
 
     /// 从委托借用原字段，仅在大额买单时读取当前买一。
@@ -68,7 +73,7 @@ impl Strategy for 盘口观察 {
 
 /// 让公共库把策略的 Trait 实现与这个实例绑定。
 #[unsafe(no_mangle)]
-pub extern "C" fn tick_plugin() -> PluginApi {
+pub extern "C" fn strategy_plugin() -> PluginApi {
     PluginApi::new(&策略)
 }
 ```
@@ -81,11 +86,11 @@ pub extern "C" fn tick_plugin() -> PluginApi {
 
 开启合成后，宿主在每条逐笔到达时就更新订单簿，随后执行回调。首次查询只从当前簿提取十档、阶段和累计价量，无需回读或积累逐笔。当前事件内的多次调用和不同策略共享同一份只读视图。下一条事件重新取值，不跨回调保存盘口引用。关闭合成或证券不支持时返回 `None`。未查询时不构造十档，也没有单独的盘口回调。
 
-每个字段分别用单线程 `OnceCell` 缓存首次解析结果，访问价格不会解析数量或其他档位。`*字段` 和 `.to_value()` 共享缓存，`.as_bytes()` 不触发解析。字段引用本身不再实现 `Copy`，需要保留引用时写 `&order.order_price`。宿主和各策略只交换字段的指针、长度及已解析代码，各自在回调栈内维护缓存，升级至 0.4.0 请重编两端。
+每个字段分别用单线程 `OnceCell` 缓存首次解析结果，访问价格不会解析数量或其他档位。`*字段` 和 `.to_value()` 共享缓存，`.as_bytes()` 不触发解析。字段引用本身不再实现 `Copy`，需要保留引用时写 `&order.order_price`。宿主和各策略只交换字段的指针、长度及已解析代码，各自在回调栈内维护缓存，升级至 0.5.0 请重编两端。
 
 ## 回调约定
 
-- [C 接口](src/abi.rs) 自动公开 `get_api_version()`，值来自 tick-api 的 Cargo 版本。宿主先校验版本，再调用 `tick_plugin()` 读取函数表和同一实例的名称。无需单独导出名称函数，也无需读取策略源码。
+- [C 接口](src/abi.rs) 自动公开 `get_api_version()`，值来自 tick-api 的 Cargo 版本。宿主先校验版本，再调用 `strategy_plugin()` 读取函数表和同一实例的名称。无需单独导出名称函数，也无需读取策略源码。
 - 生命周期方法接收 `&self, ctx: &Context<'_>`。行情与交易方法另接收下表列出的类型引用，均返回 `R`。默认方法也会被调用。公共库将成功、业务错误、可捕获的 panic 分别转换为 0、−1、−2。不得让异常越过动态库边界。
 - 同一处理器可同时接收多只股票。上下文和行情字段仅在同步回调期间有效，不保存地址或交给后台线程。跨回调保存已转换的整数、股票代码或自行复制的内容。共享统计需要同步。各股票的 `ctx.event.seq` 独立递增，不能据此推断跨股票时序。
 - `ctx.event.date` 为 YYYYMMDD，`ctx.event.time` 为 HHMMSSmmm。原始行情和市场撤单可用 `ctx.raw.as_bytes()` 借用 CSV 行。证券代码直接取值，其余字段用 `*字段` 取值，非法数值默认为 0，非法 UTF-8 默认为空串。需要区分合法零值与异常值时使用 `.to_value()?`，读取原始字节用 `.as_bytes()`。参见 [字段类型与样本](src/rows.rs)。
@@ -103,6 +108,10 @@ pub extern "C" fn tick_plugin() -> PluginApi {
 | trade | on_position | Position | 当前股票总持仓和可卖股数 |
 | trade | on_account | Account | 当前策略的可用及冻结资金 |
 | trade | on_trade_error | TradeError | 策略交易请求失败 |
+
+## 初始资金和行情订阅
+
+`Strategy::initial_cash(&self) -> i64` 只设置首次模拟开户的本金，单位是整数元。账户回报沿用万分之一元。热更新保留原本金、资金和库存。各 DLL 的市场和数据开关在宿主的 [config.toml](../tick-backtest/config.toml) 中按 `[[strategies]]` 分开设置。
 
 ## 下单与挂载
 

@@ -2,7 +2,7 @@
 use crate::{R, abi::Context, market::*, rows::*, trade::*};
 
 /// 同一个策略可同时处理多只股票，同一证券的所有回调在同一线程内串行执行。
-/// 只需定义唯一名称，其他方法默认成功返回。回调中不要保存行情或上下文的地址。
+/// 只需定义唯一名称。初始资金默认五十万元，回调默认成功返回。回调中不要保存行情或上下文的地址。
 ///
 /// 漏写策略名称时应在编译期报错。
 /// ```compile_fail,E0046
@@ -13,6 +13,11 @@ use crate::{R, abi::Context, market::*, rows::*, trade::*};
 pub trait Strategy: Sync + 'static {
     /// 唯一必填方法。返回本实例的唯一名称，热更新必须保持名称一致。
     fn get_strategy_name(&self) -> &'static str;
+
+    /// 模拟账户初始资金，单位为整数元。首次开户时生效，热更新沿用已有账户。
+    fn initial_cash(&self) -> i64 {
+        500_000
+    }
 
     /// 首次加载以及每次加载候选库时准备资源。
     fn on_load(&self, _ctx: &Context<'_>) -> R {

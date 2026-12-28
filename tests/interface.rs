@@ -21,6 +21,7 @@ fn default_callbacks() -> R {
         env!("CARGO_PKG_VERSION").as_bytes()
     );
     assert_eq!(api.get_strategy_name(), "接口样本");
+    assert_eq!(api.initial_cash(), 500_000);
     // 模拟没有开启盘口、没有交易会话的宿主。
     let host = HostApi {
         submit: no_order,

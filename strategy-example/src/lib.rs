@@ -45,6 +45,11 @@ impl Strategy for 盘口演示 {
         "盘口演示"
     }
 
+    /// 模拟初始资金按元填写。省略此方法时同样默认 50 万元，热更新不重新开户。
+    fn initial_cash(&self) -> i64 {
+        500_000
+    }
+
     /// 每次加载都检查策略参数，返回错误可拒绝加载。
     fn on_load(&self, _ctx: &Context<'_>) -> R {
         if self.买入股数 <= 0 {
@@ -262,6 +267,6 @@ impl Strategy for 盘口演示 {
 
 /// 唯一需要手写的 C 入口，公共库绑定策略实例和 API 版本。
 #[unsafe(no_mangle)]
-pub extern "C" fn tick_plugin() -> PluginApi {
+pub extern "C" fn strategy_plugin() -> PluginApi {
     PluginApi::new(&策略)
 }

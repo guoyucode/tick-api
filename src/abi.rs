@@ -196,6 +196,8 @@ pub struct PluginApi {
     pub instance: Instance,
     /// 创建函数表时从同一个策略实例取得，宿主在库卸载前复制名称。
     name: BytesRef<'static>,
+    /// 随同名称读取的模拟开户本金，单位为元。
+    initial_cash: i64,
     pub lifecycle: unsafe extern "C" fn(Instance, &Context<'_>, Lifecycle) -> i32,
     pub market: MarketCallbacks,
     pub trade: TradeCallbacks,
@@ -204,13 +206,14 @@ pub struct PluginApi {
 impl PluginApi {
     /// 函数与实例在同一个泛型构造器里绑定，调用方无须编写注册宏或传递 Rust 虚表。
     pub fn new<S: Strategy>(strategy: &'static S) -> Self {
-        // 只在创建实例接口时查询一次。捕获策略异常，空名称由加载器拒绝。
-        let name = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            strategy.get_strategy_name()
+        // 名称与本金来自同一实例。捕获策略异常，空名称或无效本金由宿主拒绝。
+        let (name, initial_cash) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (strategy.get_strategy_name(), strategy.initial_cash())
         }))
         .unwrap_or_default();
         Self {
             name: BytesRef::new(name.as_bytes()),
+            initial_cash,
             instance: Instance(std::ptr::from_ref(strategy).cast()),
             lifecycle: lifecycle::<S>,
             market: MarketCallbacks {
@@ -230,13 +233,18 @@ impl PluginApi {
         }
     }
 
+    /// 首次模拟开户使用的本金，尚未换算为交易通道的内部金额单位。
+    pub fn initial_cash(&self) -> i64 {
+        self.initial_cash
+    }
+
     /// 返回与回调绑定的策略名称，借用不跨越当前库的生命周期。
     pub fn get_strategy_name(&self) -> &str {
         std::str::from_utf8(self.name.as_bytes()).unwrap_or_default()
     }
 }
 
-/// 宿主先读公共库版本，确认一致后才按该版本的布局调用 tick_plugin。
+/// 宿主先读公共库版本，确认一致后才按该版本的布局调用 strategy_plugin。
 pub type TextFn = unsafe extern "C" fn() -> BytesRef<'static>;
 pub type EntryFn = unsafe extern "C" fn() -> PluginApi;
 
