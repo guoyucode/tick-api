@@ -7,3 +7,11 @@ pub type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const fn get_api_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+
+pub mod abi;
+mod macros;
+pub mod market;
+pub mod trade;
+pub mod prelude {
+    pub use crate::{R, abi::Context, market::*, trade::*, 行数据::*};
+}
