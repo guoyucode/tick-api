@@ -132,39 +132,6 @@ impl fmt::Debug for BytesRef<'_> {
 unsafe impl Send for BytesRef<'_> {}
 unsafe impl Sync for BytesRef<'_> {}
 
-// 字段内存布局统一为指针和长度，按需转换。
-
-macro_rules! field_ref {
-    ($(#[$doc:meta])* $name:ident, $ty:ty, $convert:path) => {
-        $(#[$doc])*
-        #[derive(Clone, Copy, Debug)]
-        #[repr(transparent)]
-        pub struct $name<'a>(BytesRef<'a>);
-
-        impl<'a> $name<'a> {
-            /// 借用原始字段字节，不含分隔逗号。保留前导零、空格和零字节。
-            #[inline]
-            pub fn as_bytes(self) -> &'a [u8] {
-                self.0.as_bytes()
-            }
-
-            // 仅在调用时转换当前字段，非法数值返回错误。
-            #[doc = concat!("按需转换为 `", stringify!($ty), "`。成功时不分配内存，格式错误或数值溢出时返回错误。")]
-            #[inline]
-            pub fn to_value(self) -> R<$ty> {
-                $convert(self.as_bytes()).ok_or_else(|| {
-                    format!(
-                        "{} 无法转换 {:?}",
-                        stringify!($name),
-                        String::from_utf8_lossy(self.as_bytes())
-                    )
-                    .into()
-                })
-            }
-        }
-    };
-}
-
 /// 解析允许省略前导零的时间并检查时分秒范围。
 #[inline]
 pub fn parse_time_bytes(text: &[u8]) -> Option<u32> {
@@ -204,25 +171,73 @@ fn flag(raw: &[u8]) -> Option<&str> {
     str::from_utf8(raw).ok()
 }
 
-field_ref!(
-    /// 八位自然日。`"20260105"` 转为 `20260105_u32`，仅检查八位数字，不检查日历。
-    DateRef,
-    u32,
-    parse_date
-);
-field_ref!(
-    /// 时间按 `HHMMSSmmm` 编码。`"093001020"` 和 `"93001020"` 都转为 `93_001_020_u32`，
-    /// 表示 09:30:01.020。校验时、分、秒范围。可用 `format!("{time:09}")` 恢复九位显示。
-    TimeRef,
-    u32,
-    parse_time_bytes
-);
-field_ref!(
-    /// 委托编号、成交编号或买卖序号。`"1053226"` 转为 `1_053_226_u64`，允许零。
-    IdRef,
-    u64,
-    integer
-);
+/// 仅在转换失败时格式化错误，正常读取字段无需分配字符串。
+#[cold]
+fn field_error(kind: &str, raw: &[u8]) -> Box<dyn std::error::Error + Send + Sync> {
+    format!("{kind} 无法转换 {:?}", String::from_utf8_lossy(raw)).into()
+}
+
+/// 八位自然日。`"20260105"` 转为 `20260105_u32`，仅检查八位数字，不检查日历。
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct DateRef<'a>(BytesRef<'a>);
+
+impl<'a> DateRef<'a> {
+    /// 借用字段原文，保留空格、前导零和零字节。
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+
+    /// 按需转换为 `u32`，格式无效时返回原始内容供排查。
+    #[inline]
+    pub fn to_value(self) -> R<u32> {
+        parse_date(self.as_bytes()).ok_or_else(|| field_error("DateRef", self.as_bytes()))
+    }
+}
+
+/// 时间按 `HHMMSSmmm` 编码。`"093001020"` 和 `"93001020"` 都转为 `93_001_020_u32`，
+/// 表示 09:30:01.020。校验时、分、秒范围。可用 `format!("{time:09}")` 恢复九位显示。
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct TimeRef<'a>(BytesRef<'a>);
+
+impl<'a> TimeRef<'a> {
+    /// 借用字段原文，保留空格、前导零和零字节。
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+
+    /// 按需转换为 `u32`，格式无效时返回原始内容供排查。
+    #[inline]
+    pub fn to_value(self) -> R<u32> {
+        parse_time_bytes(self.as_bytes()).ok_or_else(|| field_error("TimeRef", self.as_bytes()))
+    }
+}
+
+/// 委托编号、成交编号或买卖序号。`"1053226"` 转为 `1_053_226_u64`，允许零。
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct IdRef<'a>(BytesRef<'a>);
+
+impl<'a> IdRef<'a> {
+    /// 借用字段原文，保留空格、前导零和零字节。
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+
+    /// 按需转换为 `u64`，格式无效时返回原始内容供排查。
+    #[inline]
+    pub fn to_value(self) -> R<u64> {
+        integer(self.as_bytes()).ok_or_else(|| field_error("IdRef", self.as_bytes()))
+    }
+}
+
 impl IdRef<'_> {
     /// 沪市可选序号。空列及空白按未提供处理，其他非法内容仍报错。
     #[inline]
@@ -234,43 +249,126 @@ impl IdRef<'_> {
         }
     }
 }
-field_ref!(
-    /// 原始价格整数。`"114300"` 转为 `114_300_i64`，不自动添加小数点。
-    PriceRef,
-    i64,
-    integer
-);
-field_ref!(
-    /// 原始数量整数。`"-4291663196"` 转为 `-4_291_663_196_i64`，保留负值。
-    QtyRef,
-    i64,
-    integer
-);
-field_ref!(
-    /// 原始金额整数。`"5632691456"` 转为 `5_632_691_456_i64`，不按价量重新计算。
-    AmountRef,
-    i64,
-    integer
-);
-field_ref!(
-    /// 成交笔数或品种数。`"400"` 转为 `400_u64`，负数会返回错误。
-    CountRef,
-    u64,
-    integer
-);
-field_ref!(
-    /// IOPV 或不加权指数的原始整数。`"0"` 转为 `0_i64`，不推断缩放倍数。
-    IndexRef,
-    i64,
-    integer
-);
-field_ref!(
-    /// 按 UTF-8 借用标志文本。空串 `""`、空格 `" "`、零字节 `"\0"` 和数字字符 `"0"` 原样区分。
-    /// 不做 GBK 转码或买卖方向映射。遇到非 UTF-8 字节，可用 `.as_bytes()` 检查。
-    FlagRef,
-    &'a str,
-    flag
-);
+/// 原始价格整数。`"114300"` 转为 `114_300_i64`，不自动添加小数点。
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct PriceRef<'a>(BytesRef<'a>);
+
+impl<'a> PriceRef<'a> {
+    /// 借用字段原文，保留空格、前导零和零字节。
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+
+    /// 按需转换为 `i64`，格式无效时返回原始内容供排查。
+    #[inline]
+    pub fn to_value(self) -> R<i64> {
+        integer(self.as_bytes()).ok_or_else(|| field_error("PriceRef", self.as_bytes()))
+    }
+}
+
+/// 原始数量整数。`"-4291663196"` 转为 `-4_291_663_196_i64`，保留负值。
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct QtyRef<'a>(BytesRef<'a>);
+
+impl<'a> QtyRef<'a> {
+    /// 借用字段原文，保留空格、前导零和零字节。
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+
+    /// 按需转换为 `i64`，格式无效时返回原始内容供排查。
+    #[inline]
+    pub fn to_value(self) -> R<i64> {
+        integer(self.as_bytes()).ok_or_else(|| field_error("QtyRef", self.as_bytes()))
+    }
+}
+
+/// 原始金额整数。`"5632691456"` 转为 `5_632_691_456_i64`，不按价量重新计算。
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct AmountRef<'a>(BytesRef<'a>);
+
+impl<'a> AmountRef<'a> {
+    /// 借用字段原文，保留空格、前导零和零字节。
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+
+    /// 按需转换为 `i64`，格式无效时返回原始内容供排查。
+    #[inline]
+    pub fn to_value(self) -> R<i64> {
+        integer(self.as_bytes()).ok_or_else(|| field_error("AmountRef", self.as_bytes()))
+    }
+}
+
+/// 成交笔数或品种数。`"400"` 转为 `400_u64`，负数会返回错误。
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct CountRef<'a>(BytesRef<'a>);
+
+impl<'a> CountRef<'a> {
+    /// 借用字段原文，保留空格、前导零和零字节。
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+
+    /// 按需转换为 `u64`，格式无效时返回原始内容供排查。
+    #[inline]
+    pub fn to_value(self) -> R<u64> {
+        integer(self.as_bytes()).ok_or_else(|| field_error("CountRef", self.as_bytes()))
+    }
+}
+
+/// IOPV 或不加权指数的原始整数。`"0"` 转为 `0_i64`，不推断缩放倍数。
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct IndexRef<'a>(BytesRef<'a>);
+
+impl<'a> IndexRef<'a> {
+    /// 借用字段原文，保留空格、前导零和零字节。
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+
+    /// 按需转换为 `i64`，格式无效时返回原始内容供排查。
+    #[inline]
+    pub fn to_value(self) -> R<i64> {
+        integer(self.as_bytes()).ok_or_else(|| field_error("IndexRef", self.as_bytes()))
+    }
+}
+
+/// 按 UTF-8 借用标志文本。空串 `""`、空格 `" "`、零字节 `"\0"` 和数字字符 `"0"` 原样区分。
+/// 不做 GBK 转码或买卖方向映射。遇到非 UTF-8 字节，可用 `.as_bytes()` 检查。
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct FlagRef<'a>(BytesRef<'a>);
+
+impl<'a> FlagRef<'a> {
+    /// 借用字段原文，保留空格、前导零和零字节。
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+
+    /// 按需转换为 `&'a str`，格式无效时返回原始内容供排查。
+    #[inline]
+    pub fn to_value(self) -> R<&'a str> {
+        flag(self.as_bytes()).ok_or_else(|| field_error("FlagRef", self.as_bytes()))
+    }
+}
 
 // 按固定列数切分字节区间，允许多一个尾逗号。
 #[inline]
