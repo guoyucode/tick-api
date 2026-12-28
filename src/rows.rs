@@ -4,7 +4,7 @@
 //! [`OrderRow`]、[`TradeRow`]、[`QuoteRow`] 的字段示例对应 2026-01-05 的
 //! `000001.SZ` 样本。在 tick-backtest 仓库运行 `cargo run --example fields` 可以逐列核对结果。
 //!
-//! - `symbol` 和 `exchange_code` 直接取值。其他字段用 `.to_value()?` 转换，
+//! - `symbol` 和 `exchange_code` 直接取值。其他字段用 `.get()?` 或 `.to_value()?` 转换，
 //!   或用 `.as_bytes()` 查看原始字节。重复用到的值可在第一次转换后保存。
 //! - 价格、数量、金额、指数保留源文件整数和符号，不换算单位。
 //! - 数字和 [`Symbol`] 可跨回调保存。字符串和字节切片只在原始行有效期间可用。
@@ -177,63 +177,159 @@ fn field_error(kind: &str, raw: &[u8]) -> Box<dyn std::error::Error + Send + Syn
     format!("{kind} 无法转换 {:?}", String::from_utf8_lossy(raw)).into()
 }
 
-/// 八位自然日。`"20260105"` 转为 `20260105_u32`，仅检查八位数字，不检查日历。
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct DateRef<'a>(BytesRef<'a>);
+/// 原始字段的解码规则。类型在编译期确定，不在每个字段内保存函数指针。
+pub trait FieldKind<'a>: Copy {
+    /// 数值按值返回，文本继续借用这一行的原始字节。
+    type Value: Copy;
+    /// 解码失败时用原字段类型定位问题。
+    const NAME: &'static str;
+    /// 按该字段的格式解析，失败时由 FieldRef 统一补充错误信息。
+    const PARSE: fn(&'a [u8]) -> Option<Self::Value>;
+}
 
-impl<'a> DateRef<'a> {
-    /// 借用字段原文，保留空格、前导零和零字节。
+/// 各类字段共用相同的原行借用，只用零大小标记区分价格、数量、日期等语义。
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct FieldRef<'a, K> {
+    raw: BytesRef<'a>,
+    kind: std::marker::PhantomData<K>,
+}
+
+impl<'a, K: FieldKind<'a>> FieldRef<'a, K> {
+    /// 切列时仅记录原始字节范围，不触发转换。
+    #[inline]
+    fn new(raw: BytesRef<'a>) -> Self {
+        Self {
+            raw,
+            kind: std::marker::PhantomData,
+        }
+    }
+
+    /// 保留原文的空格、前导零和零字节。
     #[inline]
     pub fn as_bytes(self) -> &'a [u8] {
-        self.0.as_bytes()
+        self.raw.as_bytes()
     }
 
-    /// 按需转换为 `u32`，格式无效时返回原始内容供排查。
+    /// 按需解析当前字段。只在出错时格式化诊断信息。
     #[inline]
-    pub fn to_value(self) -> R<u32> {
-        parse_date(self.as_bytes()).ok_or_else(|| field_error("DateRef", self.as_bytes()))
+    pub fn get(self) -> R<K::Value> {
+        let raw = self.as_bytes();
+        (K::PARSE)(raw).ok_or_else(|| field_error(K::NAME, raw))
+    }
+
+    /// 保留原有调用方式，和 get() 共用解码规则。
+    #[inline]
+    pub fn to_value(self) -> R<K::Value> {
+        self.get()
     }
 }
+
+/// 独立的类型标记使相同整数宽度的价格、数量和金额仍是不同的字段类型。
+pub mod kind {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Date {}
+    impl<'a> FieldKind<'a> for Date {
+        type Value = u32;
+        const NAME: &'static str = "DateRef";
+        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = parse_date;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Time {}
+    impl<'a> FieldKind<'a> for Time {
+        type Value = u32;
+        const NAME: &'static str = "TimeRef";
+        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = parse_time_bytes;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Id {}
+    impl<'a> FieldKind<'a> for Id {
+        type Value = u64;
+        const NAME: &'static str = "IdRef";
+        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Price {}
+    impl<'a> FieldKind<'a> for Price {
+        type Value = i64;
+        const NAME: &'static str = "PriceRef";
+        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Qty {}
+    impl<'a> FieldKind<'a> for Qty {
+        type Value = i64;
+        const NAME: &'static str = "QtyRef";
+        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Amount {}
+    impl<'a> FieldKind<'a> for Amount {
+        type Value = i64;
+        const NAME: &'static str = "AmountRef";
+        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Count {}
+    impl<'a> FieldKind<'a> for Count {
+        type Value = u64;
+        const NAME: &'static str = "CountRef";
+        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Index {}
+    impl<'a> FieldKind<'a> for Index {
+        type Value = i64;
+        const NAME: &'static str = "IndexRef";
+        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Flag {}
+    impl<'a> FieldKind<'a> for Flag {
+        type Value = &'a str;
+        const NAME: &'static str = "FlagRef";
+        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = flag;
+    }
+}
+
+/// 八位自然日。`"20260105"` 转为 `20260105_u32`，仅检查八位数字，不检查日历。
+pub type DateRef<'a> = FieldRef<'a, kind::Date>;
 
 /// 时间按 `HHMMSSmmm` 编码。`"093001020"` 和 `"93001020"` 都转为 `93_001_020_u32`，
 /// 表示 09:30:01.020。校验时、分、秒范围。可用 `format!("{time:09}")` 恢复九位显示。
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct TimeRef<'a>(BytesRef<'a>);
-
-impl<'a> TimeRef<'a> {
-    /// 借用字段原文，保留空格、前导零和零字节。
-    #[inline]
-    pub fn as_bytes(self) -> &'a [u8] {
-        self.0.as_bytes()
-    }
-
-    /// 按需转换为 `u32`，格式无效时返回原始内容供排查。
-    #[inline]
-    pub fn to_value(self) -> R<u32> {
-        parse_time_bytes(self.as_bytes()).ok_or_else(|| field_error("TimeRef", self.as_bytes()))
-    }
-}
+pub type TimeRef<'a> = FieldRef<'a, kind::Time>;
 
 /// 委托编号、成交编号或买卖序号。`"1053226"` 转为 `1_053_226_u64`，允许零。
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct IdRef<'a>(BytesRef<'a>);
+pub type IdRef<'a> = FieldRef<'a, kind::Id>;
 
-impl<'a> IdRef<'a> {
-    /// 借用字段原文，保留空格、前导零和零字节。
-    #[inline]
-    pub fn as_bytes(self) -> &'a [u8] {
-        self.0.as_bytes()
-    }
+/// 原始价格整数。`"114300"` 转为 `114_300_i64`，不自动添加小数点。
+pub type PriceRef<'a> = FieldRef<'a, kind::Price>;
 
-    /// 按需转换为 `u64`，格式无效时返回原始内容供排查。
-    #[inline]
-    pub fn to_value(self) -> R<u64> {
-        integer(self.as_bytes()).ok_or_else(|| field_error("IdRef", self.as_bytes()))
-    }
-}
+/// 原始数量整数。`"-4291663196"` 转为 `-4_291_663_196_i64`，保留负值。
+pub type QtyRef<'a> = FieldRef<'a, kind::Qty>;
+
+/// 原始金额整数。`"5632691456"` 转为 `5_632_691_456_i64`，不按价量重新计算。
+pub type AmountRef<'a> = FieldRef<'a, kind::Amount>;
+
+/// 成交笔数或品种数。`"400"` 转为 `400_u64`，负数会返回错误。
+pub type CountRef<'a> = FieldRef<'a, kind::Count>;
+
+/// IOPV 或不加权指数的原始整数。`"0"` 转为 `0_i64`，不推断缩放倍数。
+pub type IndexRef<'a> = FieldRef<'a, kind::Index>;
+
+/// 按 UTF-8 借用标志文本。空串 `""`、空格 `" "`、零字节 `"\0"` 和数字字符 `"0"` 原样区分。
+/// 不做 GBK 转码或买卖方向映射。遇到非 UTF-8 字节，可用 `.as_bytes()` 检查。
+pub type FlagRef<'a> = FieldRef<'a, kind::Flag>;
 
 impl IdRef<'_> {
     /// 沪市可选序号。空列及空白按未提供处理，其他非法内容仍报错。
@@ -244,120 +340,6 @@ impl IdRef<'_> {
         } else {
             self.to_value()
         }
-    }
-}
-/// 原始价格整数。`"114300"` 转为 `114_300_i64`，不自动添加小数点。
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct PriceRef<'a>(BytesRef<'a>);
-
-impl<'a> PriceRef<'a> {
-    /// 借用字段原文，保留空格、前导零和零字节。
-    #[inline]
-    pub fn as_bytes(self) -> &'a [u8] {
-        self.0.as_bytes()
-    }
-
-    /// 按需转换为 `i64`，格式无效时返回原始内容供排查。
-    #[inline]
-    pub fn to_value(self) -> R<i64> {
-        integer(self.as_bytes()).ok_or_else(|| field_error("PriceRef", self.as_bytes()))
-    }
-}
-
-/// 原始数量整数。`"-4291663196"` 转为 `-4_291_663_196_i64`，保留负值。
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct QtyRef<'a>(BytesRef<'a>);
-
-impl<'a> QtyRef<'a> {
-    /// 借用字段原文，保留空格、前导零和零字节。
-    #[inline]
-    pub fn as_bytes(self) -> &'a [u8] {
-        self.0.as_bytes()
-    }
-
-    /// 按需转换为 `i64`，格式无效时返回原始内容供排查。
-    #[inline]
-    pub fn to_value(self) -> R<i64> {
-        integer(self.as_bytes()).ok_or_else(|| field_error("QtyRef", self.as_bytes()))
-    }
-}
-
-/// 原始金额整数。`"5632691456"` 转为 `5_632_691_456_i64`，不按价量重新计算。
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct AmountRef<'a>(BytesRef<'a>);
-
-impl<'a> AmountRef<'a> {
-    /// 借用字段原文，保留空格、前导零和零字节。
-    #[inline]
-    pub fn as_bytes(self) -> &'a [u8] {
-        self.0.as_bytes()
-    }
-
-    /// 按需转换为 `i64`，格式无效时返回原始内容供排查。
-    #[inline]
-    pub fn to_value(self) -> R<i64> {
-        integer(self.as_bytes()).ok_or_else(|| field_error("AmountRef", self.as_bytes()))
-    }
-}
-
-/// 成交笔数或品种数。`"400"` 转为 `400_u64`，负数会返回错误。
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct CountRef<'a>(BytesRef<'a>);
-
-impl<'a> CountRef<'a> {
-    /// 借用字段原文，保留空格、前导零和零字节。
-    #[inline]
-    pub fn as_bytes(self) -> &'a [u8] {
-        self.0.as_bytes()
-    }
-
-    /// 按需转换为 `u64`，格式无效时返回原始内容供排查。
-    #[inline]
-    pub fn to_value(self) -> R<u64> {
-        integer(self.as_bytes()).ok_or_else(|| field_error("CountRef", self.as_bytes()))
-    }
-}
-
-/// IOPV 或不加权指数的原始整数。`"0"` 转为 `0_i64`，不推断缩放倍数。
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct IndexRef<'a>(BytesRef<'a>);
-
-impl<'a> IndexRef<'a> {
-    /// 借用字段原文，保留空格、前导零和零字节。
-    #[inline]
-    pub fn as_bytes(self) -> &'a [u8] {
-        self.0.as_bytes()
-    }
-
-    /// 按需转换为 `i64`，格式无效时返回原始内容供排查。
-    #[inline]
-    pub fn to_value(self) -> R<i64> {
-        integer(self.as_bytes()).ok_or_else(|| field_error("IndexRef", self.as_bytes()))
-    }
-}
-
-/// 按 UTF-8 借用标志文本。空串 `""`、空格 `" "`、零字节 `"\0"` 和数字字符 `"0"` 原样区分。
-/// 不做 GBK 转码或买卖方向映射。遇到非 UTF-8 字节，可用 `.as_bytes()` 检查。
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct FlagRef<'a>(BytesRef<'a>);
-
-impl<'a> FlagRef<'a> {
-    /// 借用字段原文，保留空格、前导零和零字节。
-    #[inline]
-    pub fn as_bytes(self) -> &'a [u8] {
-        self.0.as_bytes()
-    }
-
-    /// 按需转换为 `&'a str`，格式无效时返回原始内容供排查。
-    #[inline]
-    pub fn to_value(self) -> R<&'a str> {
-        flag(self.as_bytes()).ok_or_else(|| field_error("FlagRef", self.as_bytes()))
     }
 }
 
@@ -431,14 +413,14 @@ impl<'a> OrderRow<'a> {
         Ok(Self {
             symbol,
             exchange_code,
-            date: DateRef(fields[2]),
-            time: TimeRef(fields[3]),
-            order_seq: IdRef(fields[4]),
-            order_id: IdRef(fields[5]),
-            order_type: FlagRef(fields[6]),
-            order_code: FlagRef(fields[7]),
-            order_price: PriceRef(fields[8]),
-            order_qty: QtyRef(fields[9]),
+            date: DateRef::new(fields[2]),
+            time: TimeRef::new(fields[3]),
+            order_seq: IdRef::new(fields[4]),
+            order_id: IdRef::new(fields[5]),
+            order_type: FlagRef::new(fields[6]),
+            order_code: FlagRef::new(fields[7]),
+            order_price: PriceRef::new(fields[8]),
+            order_qty: QtyRef::new(fields[9]),
         })
     }
 }
@@ -508,16 +490,16 @@ impl<'a> TradeRow<'a> {
         Ok(Self {
             symbol,
             exchange_code,
-            date: DateRef(fields[2]),
-            time: TimeRef(fields[3]),
-            trade_seq: IdRef(fields[4]),
-            trade_code: FlagRef(fields[5]),
-            order_code: FlagRef(fields[6]),
-            bs_flag: FlagRef(fields[7]),
-            trade_price: PriceRef(fields[8]),
-            trade_qty: QtyRef(fields[9]),
-            ask_id: IdRef(fields[10]),
-            bid_id: IdRef(fields[11]),
+            date: DateRef::new(fields[2]),
+            time: TimeRef::new(fields[3]),
+            trade_seq: IdRef::new(fields[4]),
+            trade_code: FlagRef::new(fields[5]),
+            order_code: FlagRef::new(fields[6]),
+            bs_flag: FlagRef::new(fields[7]),
+            trade_price: PriceRef::new(fields[8]),
+            trade_qty: QtyRef::new(fields[9]),
+            ask_id: IdRef::new(fields[10]),
+            bid_id: IdRef::new(fields[11]),
         })
     }
 }
@@ -610,34 +592,34 @@ impl<'a> QuoteRow<'a> {
         Ok(Self {
             symbol,
             exchange_code,
-            date: DateRef(fields[2]),
-            time: TimeRef(fields[3]),
-            price: PriceRef(fields[4]),
-            volume: QtyRef(fields[5]),
-            amount: AmountRef(fields[6]),
-            trade_count: CountRef(fields[7]),
-            iopv: IndexRef(fields[8]),
-            trade_flag: FlagRef(fields[9]),
-            bs_flag: FlagRef(fields[10]),
-            total_volume: QtyRef(fields[11]),
-            total_amount: AmountRef(fields[12]),
-            high_price: PriceRef(fields[13]),
-            low_price: PriceRef(fields[14]),
-            open_price: PriceRef(fields[15]),
-            prev_close: PriceRef(fields[16]),
-            ask_prices: std::array::from_fn(|level| PriceRef(fields[17 + level])),
-            ask_sizes: std::array::from_fn(|level| QtyRef(fields[27 + level])),
-            bid_prices: std::array::from_fn(|level| PriceRef(fields[37 + level])),
-            bid_sizes: std::array::from_fn(|level| QtyRef(fields[47 + level])),
-            weighted_ask: PriceRef(fields[57]),
-            weighted_bid: PriceRef(fields[58]),
-            total_ask: QtyRef(fields[59]),
-            total_bid: QtyRef(fields[60]),
-            unweighted_index: IndexRef(fields[61]),
-            instruments: CountRef(fields[62]),
-            rising: CountRef(fields[63]),
-            falling: CountRef(fields[64]),
-            unchanged: CountRef(fields[65]),
+            date: DateRef::new(fields[2]),
+            time: TimeRef::new(fields[3]),
+            price: PriceRef::new(fields[4]),
+            volume: QtyRef::new(fields[5]),
+            amount: AmountRef::new(fields[6]),
+            trade_count: CountRef::new(fields[7]),
+            iopv: IndexRef::new(fields[8]),
+            trade_flag: FlagRef::new(fields[9]),
+            bs_flag: FlagRef::new(fields[10]),
+            total_volume: QtyRef::new(fields[11]),
+            total_amount: AmountRef::new(fields[12]),
+            high_price: PriceRef::new(fields[13]),
+            low_price: PriceRef::new(fields[14]),
+            open_price: PriceRef::new(fields[15]),
+            prev_close: PriceRef::new(fields[16]),
+            ask_prices: std::array::from_fn(|level| PriceRef::new(fields[17 + level])),
+            ask_sizes: std::array::from_fn(|level| QtyRef::new(fields[27 + level])),
+            bid_prices: std::array::from_fn(|level| PriceRef::new(fields[37 + level])),
+            bid_sizes: std::array::from_fn(|level| QtyRef::new(fields[47 + level])),
+            weighted_ask: PriceRef::new(fields[57]),
+            weighted_bid: PriceRef::new(fields[58]),
+            total_ask: QtyRef::new(fields[59]),
+            total_bid: QtyRef::new(fields[60]),
+            unweighted_index: IndexRef::new(fields[61]),
+            instruments: CountRef::new(fields[62]),
+            rising: CountRef::new(fields[63]),
+            falling: CountRef::new(fields[64]),
+            unchanged: CountRef::new(fields[65]),
         })
     }
 }
@@ -735,17 +717,17 @@ mod tests {
         assert!(order.order_qty.to_value().is_err());
         assert!(order.time.to_value().is_err());
         assert!(
-            IdRef(BytesRef::new(b"18446744073709551616"))
+            IdRef::new(BytesRef::new(b"18446744073709551616"))
                 .to_value()
                 .is_err()
         );
         assert!(
-            AmountRef(BytesRef::new(b"9223372036854775808"))
+            AmountRef::new(BytesRef::new(b"9223372036854775808"))
                 .to_value()
                 .is_err()
         );
         assert_eq!(
-            QtyRef(BytesRef::new(b"-9223372036854775808")).to_value()?,
+            QtyRef::new(BytesRef::new(b"-9223372036854775808")).to_value()?,
             i64::MIN
         );
         Ok(())
