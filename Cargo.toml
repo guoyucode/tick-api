@@ -4,3 +4,8 @@ version = "0.3.0"
 edition = "2024"
 
 [dependencies]
+
+[workspace]
+members = ["strategy-example"]
+default-members = [".", "strategy-example"]
+resolver = "3"
