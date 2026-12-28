@@ -1,12 +1,12 @@
 use tick_api::prelude::*;
 
-fn order(_: &Context<'_>, _: &逐笔委托<'_>) -> R {
+fn order(_: &Context<'_>, _: &OrderRow<'_>) -> R {
     Ok(())
 }
 fn init(_: &Context<'_>) -> R {
     Ok(())
 }
-fn fill(_: &Context<'_>, _: &成交回报) -> R {
+fn fill(_: &Context<'_>, _: &Execution) -> R {
     Ok(())
 }
 
@@ -18,7 +18,7 @@ tick_api::export_strategy! {
 }
 
 #[test]
-fn 可选回调不生成空处理器() {
+fn optional_callbacks() {
     assert_eq!(
         get_api_version().as_bytes(),
         env!("CARGO_PKG_VERSION").as_bytes()
@@ -32,22 +32,22 @@ fn 可选回调不生成空处理器() {
     assert!(a.lifecycle.on_day_end.is_none());
 }
 #[test]
-fn 两市撤单借用对应母单不复制() -> R {
+fn cancel_identity() -> R {
     let raw = b"600000.SH,600000,20260105,093001000,123,56,D,B,124600,100";
-    let sh = 逐笔委托::解析(raw)?;
-    let d = 逐笔撤单::沪市(&sh).unwrap();
-    assert_eq!(d.方向, b'B');
+    let sh = OrderRow::parse(raw)?;
+    let d = CancelRow::from_sh(&sh).unwrap();
+    assert_eq!(d.side, b'B');
     assert_eq!(
-        d.交易所委托号.as_bytes().as_ptr(),
-        sh.交易所委托号.as_bytes().as_ptr()
+        d.order_id.as_bytes().as_ptr(),
+        sh.order_id.as_bytes().as_ptr()
     );
     for (a, b, side) in [(81, 0, b'S'), (0, 81, b'B')] {
         let bytes = format!("000001.SZ,000001,20260105,093001000,99,C,0,,0,300,{a},{b}");
-        let sz = 逐笔成交::解析(bytes.as_bytes())?;
-        let d = 逐笔撤单::深市(&sz).unwrap();
-        assert_eq!(d.方向, side);
-        assert_eq!(d.交易所委托号.to_value()?, 81);
-        assert_eq!(d.数量.as_bytes().as_ptr(), sz.成交数量.as_bytes().as_ptr());
+        let sz = TradeRow::parse(bytes.as_bytes())?;
+        let d = CancelRow::from_sz(&sz).unwrap();
+        assert_eq!(d.side, side);
+        assert_eq!(d.order_id.to_value()?, 81);
+        assert_eq!(d.qty.as_bytes().as_ptr(), sz.trade_qty.as_bytes().as_ptr());
     }
     Ok(())
 }

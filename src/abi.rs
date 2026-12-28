@@ -1,38 +1,38 @@
 //! 两张函数表。引用仅在同步调用中有效，所有跨库的内存由创建方释放。
-use crate::{R, market::*, trade::*, 行数据::*};
+use crate::{R, market::*, rows::*, trade::*};
 use std::{ffi::c_void, mem::MaybeUninit};
 
 /// 传入的句柄和订单归属由宿主决定，策略无法指定其他策略名称。
 #[repr(C)]
 pub struct HostApi {
-    pub orderbook: unsafe extern "C" fn(*const c_void, *mut 实时盘口) -> bool,
-    pub submit: unsafe extern "C" fn(*const c_void, &委托请求) -> u64,
+    pub orderbook: unsafe extern "C" fn(*const c_void, *mut OrderBookView) -> bool,
+    pub submit: unsafe extern "C" fn(*const c_void, &OrderRequest) -> u64,
     pub cancel: unsafe extern "C" fn(*const c_void, u64) -> bool,
-    pub order: unsafe extern "C" fn(*const c_void, u64, *mut 委托回报) -> bool,
-    pub position: unsafe extern "C" fn(*const c_void, *mut 持仓) -> bool,
-    pub account: unsafe extern "C" fn(*const c_void, *mut 账户资金) -> bool,
-    pub save: unsafe extern "C" fn(*const c_void, 字节引用<'_>) -> bool,
+    pub order: unsafe extern "C" fn(*const c_void, u64, *mut OrderUpdate) -> bool,
+    pub position: unsafe extern "C" fn(*const c_void, *mut Position) -> bool,
+    pub account: unsafe extern "C" fn(*const c_void, *mut Account) -> bool,
+    pub save: unsafe extern "C" fn(*const c_void, BytesRef<'_>) -> bool,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
-    pub 日期: u32,
+    pub date: u32,
     /// HHMMSSmmm。收盘回调使用最后处理时间，至少为 15:00。
-    pub 时间: u32,
+    pub time: u32,
     /// 全局生命周期没有股票，数字部分为 0。
-    pub 股票代码: 股票代码,
+    pub symbol: Symbol,
     /// 当日单股本地事件号，同一原始消息与盘口共用一个序号。
-    pub 序号: u64,
+    pub seq: u64,
 }
 
 #[repr(C)]
 pub struct Context<'a> {
     pub event: Event,
-    pub 原行: 字节引用<'a>,
+    pub raw: BytesRef<'a>,
     host: &'a HostApi,
     handle: *const c_void,
-    state: 字节引用<'a>,
+    state: BytesRef<'a>,
 }
 
 impl<'a> Context<'a> {
@@ -50,8 +50,8 @@ impl<'a> Context<'a> {
             host,
             handle,
             event,
-            原行: 字节引用::new(raw),
-            state: 字节引用::new(state),
+            raw: BytesRef::new(raw),
+            state: BytesRef::new(state),
         }
     }
     /// 仅在 on_mount 期间读取。策略自行决定内容、格式和恢复办法。
@@ -60,7 +60,7 @@ impl<'a> Context<'a> {
     }
     /// 仅在 on_reload_before 期间可写。后一次写入替换前一次。
     pub fn save_state(&self, bytes: &[u8]) -> R {
-        unsafe { (self.host.save)(self.handle, 字节引用::new(bytes)) }
+        unsafe { (self.host.save)(self.handle, BytesRef::new(bytes)) }
             .then_some(())
             .ok_or_else(|| "保存挂载数据失败".into())
     }
@@ -69,10 +69,10 @@ impl<'a> Context<'a> {
         // SAFETY: 只有宿主已写入完整对象时才读取，遵守 new 的契约。
         call(out.as_mut_ptr()).then(|| unsafe { out.assume_init() })
     }
-    pub fn orderbook(&self) -> Option<实时盘口> {
+    pub fn orderbook(&self) -> Option<OrderBookView> {
         self.read(|out| unsafe { (self.host.orderbook)(self.handle, out) })
     }
-    pub fn submit_order(&self, request: &委托请求) -> R<u64> {
+    pub fn submit_order(&self, request: &OrderRequest) -> R<u64> {
         let id = unsafe { (self.host.submit)(self.handle, request) };
         if id == 0 {
             Err("报单未受理".into())
@@ -80,33 +80,33 @@ impl<'a> Context<'a> {
             Ok(id)
         }
     }
-    fn submit(&self, 方向: 买卖, 价格: i64, 数量: i64) -> R<u64> {
-        self.submit_order(&委托请求 {
-            股票代码: self.event.股票代码,
-            方向,
-            价格,
-            数量,
-            自定义编号: 0,
+    fn submit(&self, side: Side, price: i64, qty: i64) -> R<u64> {
+        self.submit_order(&OrderRequest {
+            symbol: self.event.symbol,
+            side,
+            price,
+            qty,
+            client_tag: 0,
         })
     }
     pub fn buy(&self, price: i64, qty: i64) -> R<u64> {
-        self.submit(买卖::买入, price, qty)
+        self.submit(Side::Buy, price, qty)
     }
     pub fn sell(&self, price: i64, qty: i64) -> R<u64> {
-        self.submit(买卖::卖出, price, qty)
+        self.submit(Side::Sell, price, qty)
     }
     pub fn cancel_order(&self, id: u64) -> R {
         unsafe { (self.host.cancel)(self.handle, id) }
             .then_some(())
             .ok_or_else(|| "未能撤单".into())
     }
-    pub fn get_order(&self, id: u64) -> Option<委托回报> {
+    pub fn get_order(&self, id: u64) -> Option<OrderUpdate> {
         self.read(|out| unsafe { (self.host.order)(self.handle, id, out) })
     }
-    pub fn get_position(&self) -> Option<持仓> {
+    pub fn get_position(&self) -> Option<Position> {
         self.read(|out| unsafe { (self.host.position)(self.handle, out) })
     }
-    pub fn get_account(&self) -> Option<账户资金> {
+    pub fn get_account(&self) -> Option<Account> {
         self.read(|out| unsafe { (self.host.account)(self.handle, out) })
     }
 }
@@ -116,23 +116,23 @@ impl<'a> Context<'a> {
 #[doc(hidden)]
 pub mod args {
     use super::*;
-    pub type on_order<'a> = 逐笔委托<'a>;
-    pub type on_trade<'a> = 逐笔成交<'a>;
-    pub type on_cancel<'a> = 逐笔撤单<'a>;
-    pub type on_quote<'a> = 行情快照<'a>;
-    pub type on_orderbook<'a> = 实时盘口;
-    pub type on_order_update<'a> = 委托回报;
-    pub type on_execution<'a> = 成交回报;
-    pub type on_cancel_update<'a> = 撤单回报;
-    pub type on_position<'a> = 持仓;
-    pub type on_account<'a> = 账户资金;
-    pub type on_trade_error<'a> = 交易错误;
+    pub type on_order<'a> = OrderRow<'a>;
+    pub type on_trade<'a> = TradeRow<'a>;
+    pub type on_cancel<'a> = CancelRow<'a>;
+    pub type on_quote<'a> = QuoteRow<'a>;
+    pub type on_orderbook<'a> = OrderBookView;
+    pub type on_order_update<'a> = OrderUpdate;
+    pub type on_execution<'a> = Execution;
+    pub type on_cancel_update<'a> = CancelUpdate;
+    pub type on_position<'a> = Position;
+    pub type on_account<'a> = Account;
+    pub type on_trade_error<'a> = TradeError;
 }
 
 macro_rules! callbacks {
     ($group:ident, $($field:ident),+) => {
         #[repr(C)]
-        #[derive(Default)]
+        #[derive(Default,Clone,Copy)]
         pub struct $group {
             $(pub $field: Option<for<'a> unsafe extern "C" fn(&'a Context<'a>, &'a args::$field<'a>)->i32>,)+
         }
@@ -159,7 +159,7 @@ callbacks!(
 
 pub type Hook = unsafe extern "C" fn(&Context<'_>) -> i32;
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct Lifecycle {
     pub on_load: Option<Hook>,
     pub on_mount: Option<Hook>,
@@ -174,7 +174,7 @@ pub struct Lifecycle {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct PluginApi {
     pub market: MarketCallbacks,
     pub trade: TradeCallbacks,
@@ -182,7 +182,7 @@ pub struct PluginApi {
 }
 
 /// 版本、名称在读取函数表之前获取，返回值只能在 DLL 存活时访问。
-pub type TextFn = unsafe extern "C" fn() -> 字节引用<'static>;
+pub type TextFn = unsafe extern "C" fn() -> BytesRef<'static>;
 pub type EntryFn = unsafe extern "C" fn() -> *const PluginApi;
 
 /// 将 DLL 的错误和可展开的 panic 截在本侧。宿主函数表也要在本侧捕获 panic。

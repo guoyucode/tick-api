@@ -6,13 +6,13 @@ macro_rules! export_strategy {
         $(, market: { $($event:ident : $mf:path),* $(,)? })?
         $(, trade: { $($report:ident : $tf:path),* $(,)? })? $(,)?) => {
         #[unsafe(no_mangle)]
-        pub extern "C" fn get_api_version()->$crate::行数据::字节引用<'static>{
-            $crate::行数据::字节引用::new($crate::get_api_version().as_bytes())
+        pub extern "C" fn get_api_version()->$crate::rows::BytesRef<'static>{
+            $crate::rows::BytesRef::new($crate::get_api_version().as_bytes())
         }
         #[unsafe(no_mangle)]
-        pub extern "C" fn get_strategy_name()->$crate::行数据::字节引用<'static>{
+        pub extern "C" fn get_strategy_name()->$crate::rows::BytesRef<'static>{
             const NAME: &str=$name;
-            $crate::行数据::字节引用::new(NAME.as_bytes())
+            $crate::rows::BytesRef::new(NAME.as_bytes())
         }
         #[unsafe(no_mangle)]
         pub extern "C" fn tick_plugin()->*const $crate::abi::PluginApi {
