@@ -1,11 +1,14 @@
 use tick_api::prelude::*;
 
+// 接收借用委托，用来验证可选回调注册。
 fn order(_: &Context<'_>, _: &OrderRow<'_>) -> R {
     Ok(())
 }
+// 初始化接口测试所需的状态。
 fn init(_: &Context<'_>) -> R {
     Ok(())
 }
+// 接收独立的策略成交回报。
 fn fill(_: &Context<'_>, _: &Execution) -> R {
     Ok(())
 }
@@ -17,6 +20,7 @@ tick_api::export_strategy! {
     trade: { on_execution: fill },
 }
 
+// 验证可选回调不生成空处理器。
 #[test]
 fn optional_callbacks() {
     assert_eq!(
@@ -31,6 +35,7 @@ fn optional_callbacks() {
     assert!(a.trade.on_order_update.is_none());
     assert!(a.lifecycle.on_day_end.is_none());
 }
+// 验证两市撤单借用对应母单不复制。
 #[test]
 fn cancel_identity() -> R {
     let raw = b"600000.SH,600000,20260105,093001000,123,56,D,B,124600,100";

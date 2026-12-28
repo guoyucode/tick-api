@@ -2,7 +2,7 @@
 //! 三种解析器按固定列序工作，流式读取器在打开每个文件时校验一次表头。
 //!
 //! [`OrderRow`]、[`TradeRow`]、[`QuoteRow`] 的字段示例对应 2026-01-05 的
-//! `000001.SZ` 样本。运行 `cargo run --example fields` 可以逐列核对结果。
+//! `000001.SZ` 样本。在 tick-backtest 仓库运行 `cargo run --example fields` 可以逐列核对结果。
 //!
 //! - `symbol` 和 `exchange_code` 直接取值。其他字段用 `.to_value()?` 转换，
 //!   或用 `.as_bytes()` 查看原始字节。重复用到的值可在第一次转换后保存。
@@ -33,11 +33,13 @@ pub struct Symbol {
 }
 
 impl fmt::Display for Symbol {
+    // 按原始数据约定格式化，保持外部标识兼容。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:06}.{:?}", self.code, self.market)
     }
 }
 
+// 检查六位数字并直接累加为证券代码。
 #[inline]
 fn parse_code(raw: &[u8]) -> R<u32> {
     let digits: &[u8; 6] = raw.try_into().map_err(|_| "证券代码需要六位数字")?;
@@ -62,6 +64,7 @@ impl Symbol {
     /// assert_eq!(stock.to_string(), "000001.SZ");
     /// # Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     /// ```
+    /// 优先检查后缀，再转换六位股票代码。
     #[inline]
     pub fn parse(raw: &[u8]) -> R<Self> {
         let (digit, suffix) = raw.split_at_checked(6).ok_or("万得代码过短")?;
@@ -77,6 +80,7 @@ impl Symbol {
     }
 }
 
+// 优先复用万得代码中的六位数字，必要时单独校验交易所代码。
 #[inline]
 fn parse_symbols(wind: &[u8], exchange: &[u8]) -> R<(Symbol, u32)> {
     let symbol = Symbol::parse(wind)?;
@@ -99,6 +103,7 @@ pub struct BytesRef<'a> {
 }
 
 impl<'a> BytesRef<'a> {
+    // 记录字节起点与长度，借用期和源数据一致。
     #[inline]
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self {
@@ -108,6 +113,7 @@ impl<'a> BytesRef<'a> {
         }
     }
 
+    /// 借用原始字段字节，不分配和转码。
     #[inline]
     pub fn as_bytes(self) -> &'a [u8] {
         // SAFETY: 字段私有，安全构造只接受同寿命切片。外部调用者须满足同一借用契约。
@@ -116,6 +122,7 @@ impl<'a> BytesRef<'a> {
 }
 
 impl fmt::Debug for BytesRef<'_> {
+    // 按原始数据约定格式化，保持外部标识兼容。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.as_bytes().fmt(f)
     }
@@ -141,6 +148,7 @@ macro_rules! field_ref {
                 self.0.as_bytes()
             }
 
+            // 仅在调用时转换当前字段，非法数值返回错误。
             #[doc = concat!("按需转换为 `", stringify!($ty), "`。成功时不分配内存，格式错误或数值溢出时返回错误。")]
             #[inline]
             pub fn to_value(self) -> R<$ty> {
@@ -157,6 +165,7 @@ macro_rules! field_ref {
     };
 }
 
+/// 解析允许省略前导零的时间并检查时分秒范围。
 #[inline]
 pub fn parse_time_bytes(text: &[u8]) -> Option<u32> {
     if text.is_empty() || text.len() > 9 {
@@ -173,11 +182,13 @@ pub fn parse_time_bytes(text: &[u8]) -> Option<u32> {
     (time < 240000000 && time / 100000 % 100 < 60 && time / 1000 % 100 < 60).then_some(time)
 }
 
+// 借用数字文本并检查目标整数的取值范围。
 #[inline]
 fn integer<T: FromStr>(raw: &[u8]) -> Option<T> {
     str::from_utf8(raw).ok()?.parse().ok()
 }
 
+// 读取八位日期整数，日历有效性由宿主检查。
 #[inline]
 fn parse_date(raw: &[u8]) -> Option<u32> {
     if raw.len() != 8 || !raw.iter().all(u8::is_ascii_digit) {
@@ -186,6 +197,7 @@ fn parse_date(raw: &[u8]) -> Option<u32> {
     integer(raw)
 }
 
+// 保留原始标志文本中的空格、空串和零字节。
 #[inline]
 fn flag(raw: &[u8]) -> Option<&str> {
     // 不擅自合并空字段、空格、零字节和字符 '0'。
@@ -260,6 +272,7 @@ field_ref!(
     flag
 );
 
+// 按固定列数切分字节区间，允许多一个尾逗号。
 #[inline]
 fn split_fields<const N: usize>(row: &[u8]) -> R<[BytesRef<'_>; N]> {
     let mut fields = [BytesRef::new(&[]); N];
@@ -276,10 +289,9 @@ fn split_fields<const N: usize>(row: &[u8]) -> R<[BytesRef<'_>; N]> {
     Ok(fields)
 }
 
-/// `OrderRow.csv` 的一条记录，共 10 列。委托编号与交易所委托号分别取值，委托类型和委托代码保留原文。
+/// `逐笔委托.csv` 的一条记录，共 10 列。委托编号与交易所委托号分别取值，委托类型和委托代码保留原文。
 /// 下列示例使用 09:30:01.000 的逐笔委托，变量名为 `order`。
 #[derive(Debug)]
-#[allow(non_snake_case)]
 #[repr(C)]
 pub struct OrderRow<'a> {
     /// 含市场的证券标识。直接取 `order.symbol` 得到 `symbol`，显示为 `000001.SZ`。
@@ -322,6 +334,7 @@ impl<'a> OrderRow<'a> {
     /// # Ok(())
     /// # }
     /// ```
+    /// 委托号与交易所订单号分别保留，委托数量和价格在使用时转换。
     #[inline]
     pub fn parse(row: &'a [u8]) -> R<Self> {
         let fields = split_fields::<10>(row)?;
@@ -341,10 +354,9 @@ impl<'a> OrderRow<'a> {
     }
 }
 
-/// `TradeRow.csv` 的一条记录，共 12 列。成交文件也可能含撤单记录。不要只按行数统计实际成交笔数。
+/// `逐笔成交.csv` 的一条记录，共 12 列。成交文件也可能含撤单记录。不要只按行数统计实际成交笔数。
 /// 下列示例使用 09:30:01.020 的逐笔成交，变量名为 `trade`。
 #[derive(Debug)]
-#[allow(non_snake_case)]
 #[repr(C)]
 pub struct TradeRow<'a> {
     /// 含市场的证券标识。直接取 `trade.symbol` 得到 `symbol`，显示为 `000001.SZ`。
@@ -399,6 +411,7 @@ impl<'a> TradeRow<'a> {
     /// # Ok(())
     /// # }
     /// ```
+    /// 区分成交编号、买卖双方母单号，方向标志保留原值。
     #[inline]
     pub fn parse(row: &'a [u8]) -> R<Self> {
         let fields = split_fields::<12>(row)?;
@@ -420,10 +433,9 @@ impl<'a> TradeRow<'a> {
     }
 }
 
-/// `quote.csv` 的一条记录，共 66 列。四组盘口数组的下标 0 至 9 对应一至十档，同档价格和数量使用相同下标。
+/// `行情.csv` 的一条记录，共 66 列。四组盘口数组的下标 0 至 9 对应一至十档，同档价格和数量使用相同下标。
 /// 下列示例使用 09:30:03.000 的行情快照，变量名为 `quote`。
 #[derive(Debug)]
-#[allow(non_snake_case)]
 #[repr(C)]
 pub struct QuoteRow<'a> {
     /// 含市场的证券标识。直接取 `quote.symbol` 得到 `symbol`，显示为 `000001.SZ`。
@@ -442,8 +454,8 @@ pub struct QuoteRow<'a> {
     pub amount: AmountRef<'a>,
     /// 快照记录的成交笔数。`quote.trade_count.to_value()?` 得到 `400`（`u64`）。
     pub trade_count: CountRef<'a>,
-    /// IOPV 指标的原始整数。`quote.IOPV.to_value()?` 得到 `0`（`i64`）。
-    pub IOPV: IndexRef<'a>,
+    /// IOPV 指标的原始整数。`quote.iopv.to_value()?` 得到 `0`（`i64`）。
+    pub iopv: IndexRef<'a>,
     /// 快照成交标志原文，空串与 `"0"` 有别。`quote.trade_flag.to_value()?` 得到 `""`（`&str`）。
     pub trade_flag: FlagRef<'a>,
     /// 快照买卖标志原文，此处为空串。`quote.bs_flag.to_value()?` 得到 `""`（`&str`）。
@@ -501,6 +513,7 @@ impl<'a> QuoteRow<'a> {
     ///     Ok((quote.bid_prices[0].to_value()?, quote.bid_sizes[0].to_value()?))
     /// }
     /// ```
+    /// 四组十档字段按原文件的卖价、卖量、买价、买量顺序借用。
     #[inline]
     pub fn parse(row: &'a [u8]) -> R<Self> {
         let fields = split_fields::<66>(row)?;
@@ -514,7 +527,7 @@ impl<'a> QuoteRow<'a> {
             volume: QtyRef(fields[5]),
             amount: AmountRef(fields[6]),
             trade_count: CountRef(fields[7]),
-            IOPV: IndexRef(fields[8]),
+            iopv: IndexRef(fields[8]),
             trade_flag: FlagRef(fields[9]),
             bs_flag: FlagRef(fields[10]),
             total_volume: QtyRef(fields[11]),
@@ -544,6 +557,7 @@ impl<'a> QuoteRow<'a> {
 mod tests {
     use super::*;
 
+    // 验证代码带市场可脱离原行并恢复前导零。
     #[test]
     fn symbol_owned_and_padded() -> R {
         let code = {
@@ -562,6 +576,7 @@ mod tests {
         Ok(())
     }
 
+    // 验证委托字段借用原行按需转换。
     #[test]
     fn order_borrows_fields() -> R {
         let raw = b"600000.SH,600000,20260105,091500000,0,74,A,B,103800,100";
@@ -585,6 +600,7 @@ mod tests {
         Ok(())
     }
 
+    // 验证沪深成交标志不归一化。
     #[test]
     fn flags_preserved() -> R {
         let trade =
@@ -598,6 +614,7 @@ mod tests {
         Ok(())
     }
 
+    // 验证快照十档列位置及负数。
     #[test]
     fn quote_depth_and_negatives() -> R {
         let mut fields = (0..66).map(|i| i.to_string()).collect::<Vec<_>>();
@@ -617,6 +634,7 @@ mod tests {
         Ok(())
     }
 
+    // 验证未用列不提前转换且错误值不默认为零。
     #[test]
     fn lazy_parse_errors() -> R {
         let order = OrderRow::parse(

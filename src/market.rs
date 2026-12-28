@@ -17,6 +17,7 @@ pub struct CancelRow<'a> {
 }
 
 impl<'a> CancelRow<'a> {
+    /// 从沪市 D 委托借用撤单字段，保持原始价格和数量。
     pub fn from_sh(row: &OrderRow<'a>) -> Option<Self> {
         if row.symbol.market != Market::SH || row.order_type.as_bytes() != b"D" {
             return None;
@@ -36,6 +37,7 @@ impl<'a> CancelRow<'a> {
         })
     }
 
+    /// 从深市 C 记录的非零买卖序号确定母单及方向。
     pub fn from_sz(row: &TradeRow<'a>) -> Option<Self> {
         if row.symbol.market != Market::SZ || row.trade_code.as_bytes() != b"C" {
             return None;
@@ -98,10 +100,12 @@ pub struct OrderBookView {
 }
 
 impl OrderBookView {
+    /// 合并高低两段，恢复精确累计成交额。
     pub fn total_amount(&self) -> i128 {
         (i128::from(self.amount_parts[1]) << 64) | i128::from(self.amount_parts[0])
     }
 
+    /// 在竞价阶段读取虚拟匹配价格。
     pub fn indicative_price(&self) -> Option<i64> {
         matches!(self.phase, Phase::OpeningAuction | Phase::ClosingAuction)
             .then_some(self.bids[0].price)
