@@ -4,7 +4,7 @@
 
 ## 编译示例
 
-示例的 [lib.rs](strategy-example/src/lib.rs) 导出动态库入口，[strategy.rs](strategy-example/src/strategy.rs) 保存状态并接收回调，[logic.rs](strategy-example/src/strategy/logic.rs) 用独立函数接收 `&盘口演示`。只改交易规则时，修改这些函数后重新编译并热替换同名库即可。旧库通过 `on_reload_before` 保存累计计数，新库通过 `on_mount` 恢复，资金和持仓由宿主保留。
+示例的 [lib.rs](strategy-example/src/lib.rs) 导出动态库入口，[mod.rs](strategy-example/src/strategy/mod.rs) 保存状态并接收回调，[logic.rs](strategy-example/src/strategy/logic.rs) 用独立函数接收 `&盘口演示`。只改交易规则时，修改这些函数后重新编译并热替换同名库即可。旧库通过 `on_reload_before` 保存累计计数，新库通过 `on_mount` 恢复，资金和持仓由宿主保留。
 
 在 tick-api 根目录运行 `cargo build --release -p strategy-example`，Windows 生成 `target/release/strategy_example.dll`，Linux 生成 `target/release/libstrategy_example.so`。在同级 tick-backtest 目录中可执行以下命令。
 
@@ -24,7 +24,7 @@ crate-type = ["cdylib"]
 tick-api = { path = "../tick-api" }
 ```
 
-在 src/lib.rs 中定义策略结构体，实现 [Strategy](src/strategy.rs)。只需实现唯一的 `get_strategy_name` 和需要的回调，其他回调默认返回 `Ok(())`。策略端只需导出 `strategy_plugin()`，名称由策略实例提供。宿主和动态库应使用同一版本的 tick-api，旧版动态库需要重新编译。
+在 src/lib.rs 中定义策略结构体，实现 [Strategy](src/mod.rs)。只需实现唯一的 `get_strategy_name` 和需要的回调，其他回调默认返回 `Ok(())`。策略端只需导出 `strategy_plugin()`，名称由策略实例提供。宿主和动态库应使用同一版本的 tick-api，旧版动态库需要重新编译。
 
 ```rust
 use tick_api::prelude::*;
@@ -139,4 +139,4 @@ orderbook = ["realtime"]
 - 在个股交易会话中用 `ctx.buy(price, qty)`、`ctx.sell(price, qty)` 或 `ctx.submit_order(&request)` 提交限价委托。使用返回的订单号调用 `ctx.cancel_order(id)` 和 `ctx.get_order(id)`。持仓和资金分别调用 `ctx.get_position()`、`ctx.get_account()`。全局钩子没有个股会话。
 - 首次调用顺序为 on_load → on_mount（空数据）→ on_init。交易日由 on_day_start 与 on_day_end 包围，个股由 on_symbol_start 与 on_symbol_end 包围。更新发生在股票之间，不会重放已经执行的日初钩子。
 - 更新顺序为新库 on_load → 旧库 on_reload_before → 新库 on_mount → 新库 on_reload_after → 旧库 on_unload。旧库用 `ctx.save_state(bytes)?` 交给宿主一份字节副本。新库在 on_mount 中从 `ctx.mounted_data()` 读取并恢复。不要传裸指针或容器内存。格式由同名策略约定。挂载失败时宿主继续使用旧库，保存时应保留原状态。
-- on_unload 返回前须停止并等待策略创建的后台线程。动态库与宿主同进程运行，只加载可信代码。完整策略见 [strategy-example](strategy-example/src/strategy.rs)。
+- on_unload 返回前须停止并等待策略创建的后台线程。动态库与宿主同进程运行，只加载可信代码。完整策略见 [strategy-example](strategy-example/src/strategy/mod.rs)。
