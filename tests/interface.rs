@@ -25,6 +25,7 @@ fn default_callbacks() -> R {
     // 模拟没有开启盘口、没有交易会话的宿主。
     let host = HostApi {
         submit: no_order,
+        buy_by_weight: weighted_order,
         cancel: no_cancel,
         order: no_query,
         position: no_position,
@@ -42,6 +43,7 @@ fn default_callbacks() -> R {
     // SAFETY: 测试函数不使用句柄，所有借用均在本测试作用域中。
     unsafe {
         let ctx = Context::new(&host, std::ptr::null(), event, raw, &[]);
+        assert_eq!(ctx.buy_by_weight(124600, 0.1, 15)?, 99);
         let order = Order::new(&row, None);
         assert!(order.orderbook().is_none());
         assert!(std::ptr::eq(order.row, &row));
@@ -76,6 +78,14 @@ use std::ffi::c_void;
 /// 模拟没有报单通道。
 unsafe extern "C" fn no_order(_: *const c_void, _: &OrderRequest) -> u64 {
     0
+}
+/// 核对按权重报单的参数顺序、单位和订单号。
+unsafe extern "C" fn weighted_order(_: *const c_void, price: i64, weight: f64, max: u32) -> u64 {
+    if (price, weight, max) == (124600, 0.1, 15) {
+        99
+    } else {
+        0
+    }
 }
 /// 模拟没有可撤委托。
 unsafe extern "C" fn no_cancel(_: *const c_void, _: u64) -> bool {

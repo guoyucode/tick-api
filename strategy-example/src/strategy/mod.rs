@@ -26,7 +26,7 @@ pub static 策略: 盘口演示 = 盘口演示 {
 thread_local! {
     static 已尝试: Cell<bool> = const {Cell::new(false)};
     static 在途单号: Cell<Option<u64>> = const {Cell::new(None)};
-    static 仓位: Cell<Position> = const { Cell::new(Position{qty:0,available:0}) };
+    static 仓位: Cell<Position> = const { Cell::new(Position{qty:0,available:0,open_date:0}) };
     static 撤回股数: Cell<i64> = const { Cell::new(0) };
     static 成交数: Cell<u64> = const {Cell::new(0)};
     static 撤单数: Cell<u64> = const {Cell::new(0)};

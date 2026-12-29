@@ -77,6 +77,8 @@ pub struct CancelUpdate {
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Position {
+    /// 最早一笔未平仓买入的交易日（YYYYMMDD）。空仓为 0，部分卖出后随 FIFO 批次更新。
+    pub open_date: u32,
     pub qty: i64,
     pub available: i64,
 }

@@ -6,6 +6,7 @@ use std::{ffi::c_void, mem::MaybeUninit};
 #[repr(C)]
 pub struct HostApi {
     pub submit: unsafe extern "C" fn(*const c_void, &OrderRequest) -> u64,
+    pub buy_by_weight: unsafe extern "C" fn(*const c_void, i64, f64, u32) -> u64,
     pub cancel: unsafe extern "C" fn(*const c_void, u64) -> bool,
     pub order: unsafe extern "C" fn(*const c_void, u64, *mut OrderUpdate) -> bool,
     pub position: unsafe extern "C" fn(*const c_void, *mut Position) -> bool,
@@ -95,6 +96,18 @@ impl<'a> Context<'a> {
     pub fn buy(&self, price: i64, qty: i64) -> R<u64> {
         self.submit(Side::Buy, price, qty)
     }
+    /// 按日初净值的目标比例买入。价格单位万分之一元，weight 取 (0, 1]，例如 0.1 代表 10%。
+    /// 按日初可用现金限制预算，向下取整到 100 股。当日已受理买入笔数上限为 0 时不限。
+    pub fn buy_by_weight(&self, price: i64, weight: f64, max_daily_buys: u32) -> R<u64> {
+        // SAFETY: 宿主同步使用当前股票的会话，返回 0 表示请求未受理。
+        let id = unsafe { (self.host.buy_by_weight)(self.handle, price, weight, max_daily_buys) };
+        if id == 0 {
+            Err("按权重买入未受理".into())
+        } else {
+            Ok(id)
+        }
+    }
+
     /// 按万分之一元的限价卖出当前股票，数量单位为股。
     pub fn sell(&self, price: i64, qty: i64) -> R<u64> {
         self.submit(Side::Sell, price, qty)
