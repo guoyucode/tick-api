@@ -79,13 +79,19 @@ pub trait Strategy: Sync + 'static {
         Ok(())
     }
 
-    /// 沪市 D 和深市 C 均从这里接收，cancel.orderbook() 已反映撤单后的余量。
+    /// 单独订阅 cancel 即可接收沪市 D 和深市 C。启用盘口时可查到撤单后的余量。
     fn on_cancel(&self, _ctx: &Context<'_>, _cancel: &Cancel<'_>) -> R {
         Ok(())
     }
 
     /// 行情快照直接借用原行，不替代逐笔合成的盘口。
     fn on_quote(&self, _ctx: &Context<'_>, _quote: &QuoteRow<'_>) -> R {
+        Ok(())
+    }
+
+    /// 独立推送本股合成盘口，关闭委托、成交和快照推送仍然有效。
+    /// 同条逐笔先回调原行，再以相同的事件号借出更新后的十档。盘口回调的 ctx.raw 为空。
+    fn on_orderbook(&self, _ctx: &Context<'_>, _book: &OrderBookView) -> R {
         Ok(())
     }
 

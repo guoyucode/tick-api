@@ -30,7 +30,7 @@ pub struct Event {
 #[repr(C)]
 pub struct Context<'a> {
     pub event: Event,
-    /// 只有原始行情和市场撤单回调携带 CSV 字节，生命周期与交易回报收到空切片。
+    /// 只有原始行情和市场撤单回调携带 CSV 字节，盘口、生命周期与交易回报收到空切片。
     pub raw: BytesRef<'a>,
     host: &'a HostApi,
     handle: *const c_void,
@@ -168,6 +168,8 @@ pub struct MarketCallbacks {
     ) -> i32,
     pub on_quote:
         for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a RowInput<'a, 64>) -> i32,
+    /// 只读盘口由宿主持有，在本次同步回调结束前有效。
+    pub on_orderbook: unsafe extern "C" fn(Instance, &Context<'_>, &OrderBookView) -> i32,
 }
 
 /// 交易回报单独成组，避免把策略本身的委托和市场逐笔混用。
@@ -221,6 +223,7 @@ impl PluginApi {
                 on_trade: on_trade::<S>,
                 on_cancel: on_cancel::<S>,
                 on_quote: on_quote::<S>,
+                on_orderbook: on_orderbook::<S>,
             },
             trade: TradeCallbacks {
                 on_order_update: on_order_update::<S>,
@@ -338,6 +341,16 @@ unsafe extern "C" fn on_quote<'a, S: Strategy>(
 ) -> i32 {
     let row = QuoteRow::from_input(input);
     unsafe { invoke::<S>(instance, |s| s.on_quote(ctx, &row)) }
+}
+
+/// 将宿主借出的合成盘口直接交给策略，避免复制十档或重新解析逐笔。
+unsafe extern "C" fn on_orderbook<S: Strategy>(
+    instance: Instance,
+    ctx: &Context<'_>,
+    book: &OrderBookView,
+) -> i32 {
+    // SAFETY: 实例和处理函数由同一份函数表绑定，宿主在调用期间保持十档有效。
+    unsafe { invoke::<S>(instance, |s| s.on_orderbook(ctx, book)) }
 }
 
 /// 本策略的委托状态变更，含累计成交量。

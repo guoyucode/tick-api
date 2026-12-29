@@ -40,6 +40,26 @@ impl 盘口演示 {
         let 资金 = ctx.get_account().ok_or("未取得资金")?;
         Ok(资金.available >= 价格.saturating_mul(self.买入股数))
     }
+
+    /// 逐笔主动查询和独立盘口推送共用决策，按买一卖出隔夜持仓，空仓时按卖一买入。
+    fn 按盘口报单(&self, ctx: &Context<'_>, ob: &OrderBookView) -> R {
+        let 持仓 = 仓位.get();
+        let 结果 = if 持仓.available > 0 && ob.bids[0].price > 0 {
+            ctx.sell(ob.bids[0].price, 持仓.available)
+        } else if 持仓.qty == 0 && ob.asks[0].price > 0 {
+            if !self.资金足够(ctx, ob.asks[0].price)? {
+                已尝试.set(true);
+                return Ok(());
+            }
+            ctx.buy(ob.asks[0].price, self.买入股数)
+        } else {
+            return Ok(());
+        };
+        // 模拟拒单另有 on_trade_error 回报，避免在下一笔行情重复提交。
+        已尝试.set(true);
+        在途单号.set(结果.ok());
+        Ok(())
+    }
 }
 
 impl Strategy for 盘口演示 {
@@ -101,7 +121,7 @@ impl Strategy for 盘口演示 {
         Ok(())
     }
 
-    /// 市场委托。读取申报量和合成十档，按买一卖出可卖持仓，空仓时按卖一买入。
+    /// 市场委托。先看原始申报量，再用 order.orderbook() 查询同一事件的十档。
     fn on_order(&self, ctx: &Context<'_>, order: &Order<'_>) -> R {
         if !self.可报单(ctx) || *order.order_qty <= 0 {
             return Ok(());
@@ -109,22 +129,15 @@ impl Strategy for 盘口演示 {
         let Some(ob) = order.orderbook() else {
             return Ok(());
         };
-        let 持仓 = 仓位.get();
-        let 结果 = if 持仓.available > 0 && ob.bids[0].price > 0 {
-            ctx.sell(ob.bids[0].price, 持仓.available)
-        } else if 持仓.qty == 0 && ob.asks[0].price > 0 {
-            if !self.资金足够(ctx, ob.asks[0].price)? {
-                已尝试.set(true);
-                return Ok(());
-            }
-            ctx.buy(ob.asks[0].price, self.买入股数)
-        } else {
+        self.按盘口报单(ctx, ob)
+    }
+
+    /// 只开 orderbook 也能在此交易。若同一事件的逐笔回调已尝试过，下方检查可避免重复报单。
+    fn on_orderbook(&self, ctx: &Context<'_>, ob: &OrderBookView) -> R {
+        if !self.可报单(ctx) || ob.phase != Phase::Morning {
             return Ok(());
-        };
-        // 模拟拒单另有 on_trade_error 回报，避免在下一笔行情重复提交。
-        已尝试.set(true);
-        在途单号.set(结果.ok());
-        Ok(())
+        }
+        self.按盘口报单(ctx, ob)
     }
 
     /// 市场成交。若尚未报单，演示按成交价提交带事件号标签的限价买单。

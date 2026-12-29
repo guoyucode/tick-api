@@ -50,6 +50,23 @@ fn default_callbacks() -> R {
             (api.market.on_order)(api.instance, &ctx, &row.input(), None),
             0
         );
+        // 未重写 on_orderbook 的策略使用默认实现，传递的是合成数据，原始字节留空。
+        let book_ctx = Context::new(&host, std::ptr::null(), event, &[], &[]);
+        let book = OrderBookView {
+            symbol: row.symbol,
+            phase: Phase::Morning,
+            prev_close: 0,
+            open_price: 0,
+            high_price: 0,
+            low_price: 0,
+            last_price: 0,
+            close_price: 0,
+            total_volume: 0,
+            amount_parts: [0; 2],
+            bids: [Level::default(); 10],
+            asks: [Level::default(); 10],
+        };
+        assert_eq!((api.market.on_orderbook)(api.instance, &book_ctx, &book), 0);
         assert_eq!(
             (api.trade.on_account)(api.instance, &ctx, &Account::default()),
             0

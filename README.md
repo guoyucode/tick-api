@@ -41,6 +41,13 @@ impl Strategy for 盘口观察 {
         800_000
     }
 
+    /// 只订阅实时盘口也能直接读取十档，盘口变化时才会进入这里。
+    fn on_orderbook(&self, ctx: &Context<'_>, book: &OrderBookView) -> R {
+        let _买一 = (ctx.event.symbol, book.bids[0].price, book.bids[0].qty);
+        let _累计成交股数 = book.total_volume;
+        Ok(())
+    }
+
     /// 从委托借用原字段，仅在大额买单时读取当前买一。
     fn on_order(&self, _ctx: &Context<'_>, order: &Order<'_>) -> R {
         if *order.order_code == "B"
@@ -80,13 +87,24 @@ pub extern "C" fn strategy_plugin() -> PluginApi {
 
 ## 上下文和逐笔数据
 
-每次回调只有一个 [Context](src/abi.rs)。`ctx.event` 提供当前股票、日期、时间和事件号，`ctx.raw` 提供对应的原始行情字节，`ctx` 的其他方法用于交易和状态交接。
+每次回调只有一个 [Context](src/abi.rs)。`ctx.event` 提供当前股票、日期、时间和事件号，原始行情回调的 `ctx.raw` 提供对应的 CSV 字节，`ctx` 的其他方法用于交易和状态交接。
 
 [Order、Trade、Cancel](src/market.rs) 通过 `Deref` 借用原行。直接写 `*order.order_id`、`*trade.trade_price`、`*cancel.qty`、`*quote.bid_prices[0]` 即可取值。原有的 `.row` 写法仍然可用。三种结构都提供 `orderbook() -> Option<&OrderBookView>`。它们只持有原行和只读盘口的查询入口，不持有交易上下文。
 
-开启合成后，宿主在每条逐笔到达时就更新订单簿，随后执行回调。首次查询只从当前簿提取十档、阶段和累计价量，无需回读或积累逐笔。当前事件内的多次调用和不同策略共享同一份只读视图。下一条事件重新取值，不跨回调保存盘口引用。关闭合成或证券不支持时返回 `None`。未查询时不构造十档，也没有单独的盘口回调。
+只需要合成盘口时，在宿主的 `[[strategies]]` 条目中这样填写。
 
-每个字段分别用单线程 `OnceCell` 缓存首次解析结果，访问价格不会解析数量或其他档位。`*字段` 和 `.to_value()` 共享缓存，`.as_bytes()` 不触发解析。字段引用本身不再实现 `Copy`，需要保留引用时写 `&order.order_price`。宿主和各策略只交换字段的指针、长度及已解析代码，各自在回调栈内维护缓存，升级至 0.5.0 请重编两端。
+```toml
+tick = []
+quote = []
+orderbook = ["realtime"]
+```
+
+- `tick` 可独立选取 `"order"`、`"trade"`、`"cancel"`。沪市 D、深市 C 都只发给 `on_cancel`。策略自己的撤单回报走 `on_cancel_update`。
+- `quote = ["3s"]` 接收原始行情快照。三个数组只接受列出的英文值，空数组或省略表示不订阅该组。
+- `orderbook = ["realtime"]` 开启独立的 `on_orderbook` 回调及逐笔内查询。首个逐笔盘口、十档或成交统计变化、交易阶段变化以及收盘结算产生的新状态都会推送。相同毫秒的不同状态依次回调，未改变盘口的成交回报和原始快照不会重复推送。
+- 同一策略同时订阅原行和盘口时，先收到已更新的原行回调，再收到变化的盘口。二者的 `ctx.event.seq` 相同，查询和推送共用当次事件的十档。盘口回调的 `ctx.raw` 为空。关闭盘口或证券不支持时，查询返回 `None`，没有盘口回调。不要跨回调保留引用。
+
+每个字段分别用单线程 `OnceCell` 缓存首次解析结果，访问价格不会解析数量或其他档位。`*字段` 和 `.to_value()` 共享缓存，`.as_bytes()` 不触发解析。字段引用本身不再实现 `Copy`，需要保留引用时写 `&order.order_price`。宿主和各策略只交换字段的指针、长度及已解析代码，各自在回调栈内维护缓存，升级至 0.6.0 请重编两端。
 
 ## 回调约定
 
@@ -102,6 +120,7 @@ pub extern "C" fn strategy_plugin() -> PluginApi {
 | market | on_trade | Trade | 市场逐笔成交 |
 | market | on_cancel | Cancel | 沪市 D、深市 C，方向为 ASCII B 或 S |
 | market | on_quote | QuoteRow | 原始行情快照 |
+| market | on_orderbook | OrderBookView | 逐笔合成的实时盘口，含十档和成交统计 |
 | trade | on_order_update | OrderUpdate | 策略委托状态和累计成交数 |
 | trade | on_execution | Execution | 策略本次成交 |
 | trade | on_cancel_update | CancelUpdate | 策略撤单成功的数量 |

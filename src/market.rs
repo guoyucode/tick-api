@@ -118,7 +118,7 @@ pub enum Phase {
     Halted,
 }
 
-/// 主动查询的只读十档。未成交价及空档为零，竞价买卖一档为虚拟价量。
+/// 独立推送和主动查询共用的只读十档。未成交价及空档为零，竞价买卖一档为虚拟价量。
 #[repr(C)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct OrderBookView {
