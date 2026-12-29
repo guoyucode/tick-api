@@ -44,7 +44,7 @@ impl Strategy for 盘口演示 {
     }
 
     /// 每次加载都检查策略参数，返回错误可拒绝加载。
-    fn on_load(&self, _ctx: &Context<'_>) -> R {
+    fn on_load(&self, _ctx: &Context) -> R {
         if self.买入股数 <= 0 {
             return Err("买入股数必须大于零".into());
         }
@@ -52,7 +52,7 @@ impl Strategy for 盘口演示 {
     }
 
     /// 首次挂载为空。更新时按保存顺序恢复两个计数，长度不符则退回旧库。
-    fn on_mount(&self, ctx: &Context<'_>) -> R {
+    fn on_mount(&self, ctx: &Context) -> R {
         let data = ctx.mounted_data();
         if data.is_empty() {
             return Ok(());
@@ -68,20 +68,20 @@ impl Strategy for 盘口演示 {
     }
 
     /// 仅首次启动时清空全期统计，热更新不会重复调用。
-    fn on_init(&self, _ctx: &Context<'_>) -> R {
+    fn on_init(&self, _ctx: &Context) -> R {
         self.成交笔数.store(0, Relaxed);
         self.市场撤单数.store(0, Relaxed);
         Ok(())
     }
 
     /// 每天一次，在所有股票开始前设置当日共享信息。
-    fn on_day_start(&self, ctx: &Context<'_>) -> R {
+    fn on_day_start(&self, ctx: &Context) -> R {
         self.交易日.store(ctx.event.date, Relaxed);
         Ok(())
     }
 
     /// 每股每天一次。复用线程前清理上一只股票的数据，并查询隔夜持仓。
-    fn on_symbol_start(&self, ctx: &Context<'_>) -> R {
+    fn on_symbol_start(&self, ctx: &Context) -> R {
         已尝试.set(false);
         在途单号.set(None);
         成交数.set(0);
@@ -92,35 +92,35 @@ impl Strategy for 盘口演示 {
     }
 
     /// 市场委托。将本实例和当前委托借给独立的决策函数。
-    fn on_order(&self, ctx: &Context<'_>, order: &Order<'_>) -> R {
+    fn on_order(&self, ctx: &Context, order: &Order) -> R {
         logic::按委托报单(self, ctx, order)
     }
 
     /// 只开 orderbook 也能在此交易，直接使用宿主传入的十档。
-    fn on_orderbook(&self, ctx: &Context<'_>, ob: &OrderBookView) -> R {
+    fn on_orderbook(&self, ctx: &Context, ob: &OrderBookView) -> R {
         logic::按盘口报单(self, ctx, ob)
     }
 
     /// 市场成交。使用成交价尝试提交带事件号标签的限价买单。
-    fn on_trade(&self, ctx: &Context<'_>, trade: &Trade<'_>) -> R {
+    fn on_trade(&self, ctx: &Context, trade: &Trade) -> R {
         logic::按成交报单(self, ctx, trade)
     }
 
     /// 市场撤单。沪市 D 和深市 C 共用此入口，cancel.orderbook() 可查撤单后的十档。
-    fn on_cancel(&self, _ctx: &Context<'_>, cancel: &Cancel<'_>) -> R {
-        if *cancel.order_id != 0 {
+    fn on_cancel(&self, _ctx: &Context, cancel: &Cancel) -> R {
+        if cancel.id != 0 {
             撤单数.set(撤单数.get() + 1);
         }
         Ok(())
     }
 
     /// 原始快照。查询自己的在途单，若对手价已经超出限价，撤掉未成交余量。
-    fn on_quote(&self, ctx: &Context<'_>, quote: &QuoteRow<'_>) -> R {
+    fn on_quote(&self, ctx: &Context, quote: &Quote) -> R {
         logic::按快照撤单(self, ctx, quote)
     }
 
     /// 自己的订单状态。受理和部分成交继续跟踪，终态清除单号。filled 是累计成交股数。
-    fn on_order_update(&self, _ctx: &Context<'_>, order: &OrderUpdate) -> R {
+    fn on_order_update(&self, _ctx: &Context, order: &OrderUpdate) -> R {
         在途单号.set(match order.status {
             OrderStatus::Accepted | OrderStatus::Partial => Some(order.order_id),
             OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Rejected => None,
@@ -129,7 +129,7 @@ impl Strategy for 盘口演示 {
     }
 
     /// 自己的单次成交。fill.qty 是本笔增量，一张委托可产生多笔成交。
-    fn on_execution(&self, _ctx: &Context<'_>, fill: &Execution) -> R {
+    fn on_execution(&self, _ctx: &Context, fill: &Execution) -> R {
         if fill.qty > 0 {
             成交数.set(成交数.get() + 1);
         }
@@ -137,19 +137,19 @@ impl Strategy for 盘口演示 {
     }
 
     /// 自己的撤单成功。cancelled 是实际撤回的股数，日终自动撤余也会触发。
-    fn on_cancel_update(&self, _ctx: &Context<'_>, cancel: &CancelUpdate) -> R {
+    fn on_cancel_update(&self, _ctx: &Context, cancel: &CancelUpdate) -> R {
         撤回股数.set(撤回股数.get() + cancel.cancelled);
         Ok(())
     }
 
     /// 持仓回报是最新快照，直接覆盖总持股。下单卖出应使用 available。
-    fn on_position(&self, _ctx: &Context<'_>, position: &Position) -> R {
+    fn on_position(&self, _ctx: &Context, position: &Position) -> R {
         仓位.set(*position);
         Ok(())
     }
 
     /// 资金回报属于整个策略账户，检查可用和冻结金额，不能将不同股票的余额相加。
-    fn on_account(&self, _ctx: &Context<'_>, account: &Account) -> R {
+    fn on_account(&self, _ctx: &Context, account: &Account) -> R {
         if account.available < 0 || account.frozen < 0 {
             return Err("模拟账户资金异常".into());
         }
@@ -157,7 +157,7 @@ impl Strategy for 盘口演示 {
     }
 
     /// 模拟交易错误。错误码 1 为拒单，2 为撤单失败，记录股票、订单号和原因。
-    fn on_trade_error(&self, ctx: &Context<'_>, error: &TradeError) -> R {
+    fn on_trade_error(&self, ctx: &Context, error: &TradeError) -> R {
         eprintln!(
             "{} 订单 {} 交易错误 {}",
             ctx.event.symbol, error.order_id, error.error_code
@@ -166,7 +166,7 @@ impl Strategy for 盘口演示 {
     }
 
     /// 本股结算完毕。归并线程内计数，仅对尝试过交易的股票展示结果。
-    fn on_symbol_end(&self, ctx: &Context<'_>) -> R {
+    fn on_symbol_end(&self, ctx: &Context) -> R {
         let 股票 = ctx.event.symbol;
         self.成交笔数.fetch_add(成交数.get(), Relaxed);
         self.市场撤单数.fetch_add(撤单数.get(), Relaxed);
@@ -182,7 +182,7 @@ impl Strategy for 盘口演示 {
     }
 
     /// 全部股票结束后读取全期汇总，此时没有工作线程继续写入。
-    fn on_day_end(&self, _ctx: &Context<'_>) -> R {
+    fn on_day_end(&self, _ctx: &Context) -> R {
         eprintln!(
             "截至 {}，策略累计成交 {} 笔，收到市场撤单 {} 笔",
             self.交易日.load(Relaxed),
@@ -193,7 +193,7 @@ impl Strategy for 盘口演示 {
     }
 
     /// 更新前将两个计数按小端顺序交给宿主，保留本地数据以便回退。
-    fn on_reload_before(&self, ctx: &Context<'_>) -> R {
+    fn on_reload_before(&self, ctx: &Context) -> R {
         let mut data = [0u8; 16];
         data[..8].copy_from_slice(&self.成交笔数.load(Relaxed).to_le_bytes());
         data[8..].copy_from_slice(&self.市场撤单数.load(Relaxed).to_le_bytes());
@@ -201,13 +201,13 @@ impl Strategy for 盘口演示 {
     }
 
     /// 日内更新后不会再收到当天的 on_day_start，用更新事件恢复当前日期。
-    fn on_reload_after(&self, ctx: &Context<'_>) -> R {
+    fn on_reload_after(&self, ctx: &Context) -> R {
         self.交易日.store(ctx.event.date, Relaxed);
         Ok(())
     }
 
     /// 卸载前刷出输出缓冲。如果策略启动了后台线程，也应在这里停止并等待它们退出。
-    fn on_unload(&self, _ctx: &Context<'_>) -> R {
+    fn on_unload(&self, _ctx: &Context) -> R {
         std::io::stdout().flush()?;
         Ok(())
     }

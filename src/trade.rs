@@ -1,12 +1,25 @@
 //! 策略的交易请求与回报，不复用市场行情类型。价格单位为万分之一元，数量为股。
 use crate::rows::Symbol;
 
-/// 交易指令方向，与原始行情中的买卖标志独立。
+/// 行情、订单簿和交易指令统一使用的买卖方向。
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Side {
-    Buy,
-    Sell,
+    /// 买入。
+    Buy = 0,
+    /// 卖出。
+    Sell = 1,
+}
+
+impl Side {
+    /// 返回委托的对手方向，供逐档撮合和撤单定位使用。
+    #[inline]
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Buy => Self::Sell,
+            Self::Sell => Self::Buy,
+        }
+    }
 }
 
 /// 策略提交的限价委托。client_tag 供策略关联自身业务，订单号由交易通道生成。

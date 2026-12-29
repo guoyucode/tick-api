@@ -46,10 +46,7 @@ fn default_callbacks() -> R {
         assert!(order.orderbook().is_none());
         assert!(std::ptr::eq(order.row, &row));
         assert_eq!((api.lifecycle)(api.instance, &ctx, Lifecycle::Init), 0);
-        assert_eq!(
-            (api.market.on_order)(api.instance, &ctx, &row.input(), None),
-            0
-        );
+        assert_eq!((api.market.on_order)(api.instance, &ctx, &row, None), 0);
         // 未重写 on_orderbook 的策略使用默认实现，传递的是合成数据，原始字节留空。
         let book_ctx = Context::new(&host, std::ptr::null(), event, &[], &[]);
         let book = OrderBookView {
@@ -106,45 +103,52 @@ unsafe extern "C" fn no_save(_: *const c_void, _: BytesRef<'_>) -> bool {
 fn market_events_deref_to_borrowed_rows() -> R {
     let order_row = OrderRow::parse(b"600000.SH,600000,20260105,093001000,123,56,A,B,124600,100")?;
     let order = Order::new(&order_row, None);
-    let borrowed: &OrderRow<'_> = &order;
+    let borrowed: &OrderRow = &order;
     assert!(std::ptr::eq(borrowed, order.row));
-    assert_eq!(*order.order_id, 56);
+    assert_eq!(order.id, 56);
 
     let trade_row =
         TradeRow::parse(b"000001.SZ,000001,20260105,093001010,99,0,0,B,114300,100,1,3")?;
     let trade = Trade::new(&trade_row, None);
-    let borrowed: &TradeRow<'_> = &trade;
+    let borrowed: &TradeRow = &trade;
     assert!(std::ptr::eq(borrowed, trade.row));
-    assert_eq!(*trade.trade_price, 114300);
+    assert_eq!(trade.price, 114300);
 
-    let withdrawal = OrderRow::parse(b"600000.SH,600000,20260105,093001020,124,56,D,B,124600,80")?;
-    let cancel_row = CancelRow::from_sh(&withdrawal).unwrap();
+    let withdrawal =
+        Tick::parse_order(b"600000.SH,600000,20260105,093001020,124,56,D,B,124600,80")?;
+    let Tick::Cancel(cancel_row) = withdrawal else {
+        panic!("应为撤单")
+    };
     let cancel = Cancel::new(&cancel_row, None);
-    let borrowed: &CancelRow<'_> = &cancel;
+    let borrowed: &CancelRow = &cancel;
     assert!(std::ptr::eq(borrowed, cancel.row));
-    assert_eq!(*cancel.qty, 80);
-    assert_eq!(*cancel.order_id, *order.order_id);
+    assert_eq!(cancel.qty, 80);
+    assert_eq!(cancel.id, order.id);
     Ok(())
 }
 
-// 验证两市撤单借用对应母单不复制。
+/// 两市撤单走同一数值接口，事件序号与原委托号不混用。
 #[test]
 fn cancel_identity() -> R {
-    let raw = b"600000.SH,600000,20260105,093001000,123,56,D,B,124600,100";
-    let sh = OrderRow::parse(raw)?;
-    let d = CancelRow::from_sh(&sh).unwrap();
-    assert_eq!(d.side, b'B');
+    let Tick::Cancel(d) =
+        Tick::parse_order(b"600000.SH,600000,20260105,093001000,123,56,D,B,124600,100")?
+    else {
+        panic!("沪市未识别撤单")
+    };
     assert_eq!(
-        d.order_id.as_bytes().as_ptr(),
-        sh.order_id.as_bytes().as_ptr()
+        (d.seq, d.id, d.side, d.price, d.qty),
+        (123, 56, Side::Buy, 124600, 100)
     );
-    for (a, b, side) in [(81, 0, b'S'), (0, 81, b'B')] {
+    for (a, b, side) in [(81, 0, Side::Sell), (0, 81, Side::Buy)] {
         let bytes = format!("000001.SZ,000001,20260105,093001000,99,C,0,,0,300,{a},{b}");
-        let sz = TradeRow::parse(bytes.as_bytes())?;
-        let d = CancelRow::from_sz(&sz).unwrap();
-        assert_eq!(d.side, side);
-        assert_eq!(d.order_id.to_value()?, 81);
-        assert_eq!(d.qty.as_bytes().as_ptr(), sz.trade_qty.as_bytes().as_ptr());
+        let Tick::Cancel(c) = Tick::parse_trade(bytes.as_bytes())? else {
+            panic!("深市未识别撤单")
+        };
+        assert_eq!(
+            (c.seq, c.id, c.side, c.price, c.qty),
+            (99, 81, side, 0, 300)
+        );
     }
+    assert!(Tick::parse_trade(b"000001.SZ,000001,20260105,93000000,99,C,0,,0,300,1,2").is_err());
     Ok(())
 }

@@ -1,16 +1,7 @@
-//! 万得 L2 简单逗号分隔格式。证券代码直接转值，其余字段借用行缓冲区。
-//! 三种解析器按固定列序工作，流式读取器在打开每个文件时校验一次表头。
-//!
-//! [`OrderRow`]、[`TradeRow`]、[`QuoteRow`] 的字段示例对应 2026-01-05 的
-//! `000001.SZ` 样本。在 tick-backtest 仓库运行 `cargo run --example fields` 可以逐列核对结果。
-//!
-//! - `symbol` 和 `exchange_code` 直接取值。策略用 `*order.order_price` 按需取值，失败时返回默认值。
-//!   严格校验用 `.to_value()?`，查看原文用 `.as_bytes()`。同一字段重复访问共用一次解析。
-//! - 价格、数量、金额、指数保留源文件整数和符号，不换算单位。
-//! - 数字和 [`Symbol`] 可跨回调保存。字符串和字节切片只在原始行有效期间可用。
-
-use crate::R;
-use std::{cell::OnceCell, fmt, ops::Deref, str::FromStr};
+//! 沪深逐笔和快照的数值接口。只在读取端解释 CSV，策略和订单簿共用解析结果。
+//! 报价单位为万分之一元，数量单位为股，快照金额沿用原始整数。原文可从 ctx.raw 读取。
+use crate::{R, trade::Side};
+use std::{fmt, str::FromStr};
 
 /// 按万得代码后缀识别的市场，不根据证券编号或委托标志推断。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -164,630 +155,492 @@ fn parse_date(raw: &[u8]) -> Option<u32> {
     integer(raw)
 }
 
-// 保留原始标志文本中的空格、空串和零字节。
-#[inline]
-fn flag(raw: &[u8]) -> Option<&str> {
-    // 不擅自合并空字段、空格、零字节和字符 '0'。
-    str::from_utf8(raw).ok()
+/// 定价类型。沪市 A 只公布新增挂量，按公布的限价入簿，不推断原主动单的定价方式。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderType {
+    /// 沪市 A 或深市 0、2。
+    Limit = 0,
+    /// 深市 1。无法从该标志确定更细的市价指令。
+    Market = 1,
+    /// 深市 U，使用本方最优价。
+    OwnBest = 2,
+    /// 仅供能明确标识对手方最优的行情源使用。
+    OppositeBest = 3,
+    /// 未识别的定价方式不作为限价单撮合。
+    Unknown = 255,
 }
 
-/// 仅在转换失败时格式化错误，正常读取字段无需分配字符串。
-#[cold]
-fn field_error(kind: &str, raw: &[u8]) -> Box<dyn std::error::Error + Send + Sync> {
-    format!("{kind} 无法转换 {:?}", String::from_utf8_lossy(raw)).into()
+/// 逐笔成交的主动方。集合竞价可能没有方向，不能默认为主动买入。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aggressor {
+    Unknown = 0,
+    Buy = 1,
+    Sell = 2,
 }
 
-/// 原始字段的解码规则。类型在编译期确定，不在每个字段内保存函数指针。
-pub trait FieldKind<'a>: Copy + fmt::Debug {
-    /// 数值按值返回，文本继续借用这一行的原始字节。
-    type Value: Copy + Default + fmt::Debug;
-    /// 解码失败时用原字段类型定位问题。
-    const NAME: &'static str;
-    /// 按该字段的格式解析，失败时由 FieldRef 统一补充错误信息。
-    const PARSE: fn(&'a [u8]) -> Option<Self::Value>;
-}
-
-/// 原始字节始终借用 CSV，各字段只在第一次读取值时解析，互不影响。
-/// 解引用使用默认值，严格读取仍能区分非法内容和有效的零值。
-///
-/// ```
-/// use tick_api::rows::OrderRow;
-/// let order = OrderRow::parse(b"000001.SZ,000001,20260105,093001000,0,56,0,B,bad,100")?;
-/// let id: u64 = *order.order_id;
-/// let flag: &str = *order.order_code;
-/// assert_eq!((id, flag, *order.order_price), (56, "B", 0));
-/// assert!(order.order_price.to_value().is_err());
-/// # Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-/// ```
-#[derive(Clone, Debug)]
-pub struct FieldRef<'a, K: FieldKind<'a>> {
-    raw: BytesRef<'a>,
-    parsed: OnceCell<(K::Value, bool)>,
-}
-
-impl<'a, K: FieldKind<'a>> FieldRef<'a, K> {
-    /// 切列时只保存字节范围，未访问的字段无需解析。
+impl Aggressor {
+    /// 把原始 B、S 标志转成枚举。空列、N、空格、零字节等不表示买卖。
     #[inline]
-    pub(crate) fn new(raw: BytesRef<'a>) -> Self {
-        Self {
-            raw,
-            parsed: OnceCell::new(),
+    fn parse(raw: &[u8]) -> Self {
+        match raw {
+            b"B" => Self::Buy,
+            b"S" => Self::Sell,
+            _ => Self::Unknown,
         }
     }
 
-    /// 保留空格、前导零和零字节，不触发转换。
+    /// 只有明确的主动成交可以用买卖方向定位被动方。
     #[inline]
-    pub fn as_bytes(&self) -> &'a [u8] {
-        self.raw.as_bytes()
-    }
-
-    /// 同一字段的宽松和严格读取共享解析结果，包括失败状态。
-    #[inline]
-    fn parsed(&self) -> &(K::Value, bool) {
-        self.parsed
-            .get_or_init(|| match (K::PARSE)(self.as_bytes()) {
-                Some(value) => (value, true),
-                None => (K::Value::default(), false),
-            })
-    }
-
-    /// 按需读取，格式无效时报告原始内容供撮合与数据校验使用。
-    #[inline]
-    pub fn to_value(&self) -> R<K::Value> {
-        let &(value, valid) = self.parsed();
-        valid
-            .then_some(value)
-            .ok_or_else(|| field_error(K::NAME, self.as_bytes()))
-    }
-}
-
-impl<'a, K: FieldKind<'a>> Deref for FieldRef<'a, K> {
-    type Target = K::Value;
-
-    /// 供策略用星号直接取值，非法数字为零，非法 UTF-8 为空串。
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.parsed().0
-    }
-}
-
-/// 独立的类型标记使相同整数宽度的价格、数量和金额仍是不同的字段类型。
-pub mod kind {
-    use super::*;
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum Date {}
-    impl<'a> FieldKind<'a> for Date {
-        type Value = u32;
-        const NAME: &'static str = "DateRef";
-        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = parse_date;
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum Time {}
-    impl<'a> FieldKind<'a> for Time {
-        type Value = u32;
-        const NAME: &'static str = "TimeRef";
-        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = parse_time_bytes;
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum Id {}
-    impl<'a> FieldKind<'a> for Id {
-        type Value = u64;
-        const NAME: &'static str = "IdRef";
-        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum Price {}
-    impl<'a> FieldKind<'a> for Price {
-        type Value = i64;
-        const NAME: &'static str = "PriceRef";
-        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum Qty {}
-    impl<'a> FieldKind<'a> for Qty {
-        type Value = i64;
-        const NAME: &'static str = "QtyRef";
-        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum Amount {}
-    impl<'a> FieldKind<'a> for Amount {
-        type Value = i64;
-        const NAME: &'static str = "AmountRef";
-        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum Count {}
-    impl<'a> FieldKind<'a> for Count {
-        type Value = u64;
-        const NAME: &'static str = "CountRef";
-        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum Index {}
-    impl<'a> FieldKind<'a> for Index {
-        type Value = i64;
-        const NAME: &'static str = "IndexRef";
-        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = integer;
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    pub enum Flag {}
-    impl<'a> FieldKind<'a> for Flag {
-        type Value = &'a str;
-        const NAME: &'static str = "FlagRef";
-        const PARSE: fn(&'a [u8]) -> Option<Self::Value> = flag;
-    }
-}
-
-/// 八位自然日。`"20260105"` 转为 `20260105_u32`，仅检查八位数字，不检查日历。
-pub type DateRef<'a> = FieldRef<'a, kind::Date>;
-
-/// 时间按 `HHMMSSmmm` 编码。`"093001020"` 和 `"93001020"` 都转为 `93_001_020_u32`，
-/// 表示 09:30:01.020。校验时、分、秒范围。可用 `format!("{time:09}")` 恢复九位显示。
-pub type TimeRef<'a> = FieldRef<'a, kind::Time>;
-
-/// 委托编号、成交编号或买卖序号。`"1053226"` 转为 `1_053_226_u64`，允许零。
-pub type IdRef<'a> = FieldRef<'a, kind::Id>;
-
-/// 原始价格整数。`"114300"` 转为 `114_300_i64`，不自动添加小数点。
-pub type PriceRef<'a> = FieldRef<'a, kind::Price>;
-
-/// 原始数量整数。`"-4291663196"` 转为 `-4_291_663_196_i64`，保留负值。
-pub type QtyRef<'a> = FieldRef<'a, kind::Qty>;
-
-/// 原始金额整数。`"5632691456"` 转为 `5_632_691_456_i64`，不按价量重新计算。
-pub type AmountRef<'a> = FieldRef<'a, kind::Amount>;
-
-/// 成交笔数或品种数。`"400"` 转为 `400_u64`，负数会返回错误。
-pub type CountRef<'a> = FieldRef<'a, kind::Count>;
-
-/// IOPV 或不加权指数的原始整数。`"0"` 转为 `0_i64`，不推断缩放倍数。
-pub type IndexRef<'a> = FieldRef<'a, kind::Index>;
-
-/// 按 UTF-8 借用标志文本。空串 `""`、空格 `" "`、零字节 `"\0"` 和数字字符 `"0"` 原样区分。
-/// 不做 GBK 转码或买卖方向映射。遇到非 UTF-8 字节，可用 `.as_bytes()` 检查。
-pub type FlagRef<'a> = FieldRef<'a, kind::Flag>;
-
-impl IdRef<'_> {
-    /// 沪市可选序号。空列及空白按未提供处理，其他非法内容仍报错。
-    #[inline]
-    pub fn or_zero(&self) -> R<u64> {
-        if self.as_bytes().trim_ascii().is_empty() {
-            Ok(0)
-        } else {
-            self.to_value()
+    pub fn side(self) -> Option<Side> {
+        match self {
+            Self::Buy => Some(Side::Buy),
+            Self::Sell => Some(Side::Sell),
+            Self::Unknown => None,
         }
     }
 }
 
-/// 动态库只接收已切分的字段范围和已解析的代码。OnceCell 留在各自的 Rust 调用栈中。
-/// N 是除去前两列代码后的字段数，字段顺序与日包一致，传递时无需再切 CSV。
+/// 新增委托。宿主对同一条记录只构造一份数值，盘口和策略均借用这份数据。
 #[repr(C)]
-pub struct RowInput<'a, const N: usize> {
-    symbol: Symbol,
-    exchange_code: u32,
-    fields: [BytesRef<'a>; N],
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderRow {
+    /// 证券标识，例如 000001.SZ。
+    pub symbol: Symbol,
+    /// CSV 第二列的六位数字代码，保留与万得代码不同的值。
+    pub exchange_code: u32,
+    /// 交易日期 YYYYMMDD。
+    pub date: u32,
+    /// 委托时间 HHMMSSmmm。
+    pub time: u32,
+    /// 委托事件序号。沪市历史日包中可能缺失，记为 0。
+    pub seq: u64,
+    /// 交易所委托号，用于定位后续成交和撤单。
+    pub id: u64,
+    /// 定价类型，例如 OrderType::Limit。
+    pub kind: OrderType,
+    /// 买卖方向，Side::Buy 或 Side::Sell。
+    pub side: Side,
+    /// 源文件委托价，114300 表示 11.43 元。市价单可能为 0。
+    pub price: i64,
+    /// 新增挂单股数。沪市通常只包含主动成交后的余量。
+    pub qty: i64,
 }
 
-// 按固定列数切分字节区间，允许多一个尾逗号。
+/// 市场成交。买卖两侧的母单号与成交事件序号分别保存。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TradeRow {
+    /// 证券标识。
+    pub symbol: Symbol,
+    /// CSV 第二列的六位数字代码。
+    pub exchange_code: u32,
+    /// 交易日期 YYYYMMDD。
+    pub date: u32,
+    /// 成交时间 HHMMSSmmm。
+    pub time: u32,
+    /// 成交事件序号，沪市历史记录允许为 0。
+    pub seq: u64,
+    /// 叫买委托号。
+    pub bid_id: u64,
+    /// 叫卖委托号。
+    pub ask_id: u64,
+    /// 原始 BS 标志对应的主动方向，集合成交扣量规则由撮合层决定。
+    pub aggressor: Aggressor,
+    /// 实际成交价，万分之一元。
+    pub price: i64,
+    /// 本次成交股数。
+    pub qty: i64,
+}
+
+/// 沪市 D 和深市 C 转成同一种撤单，事件序号与被撤委托号含义不同。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelRow {
+    /// 证券标识。
+    pub symbol: Symbol,
+    /// 交易日期 YYYYMMDD。
+    pub date: u32,
+    /// 撤单时间 HHMMSSmmm。
+    pub time: u32,
+    /// 沪市的委托编号或深市的成交编号。
+    pub seq: u64,
+    /// 被撤销的交易所委托号。
+    pub id: u64,
+    /// 被撤销委托的买卖方向。
+    pub side: Side,
+    /// 撤单行的原始价格，未提供时为 0，不反推原挂价。
+    pub price: i64,
+    /// 本次撤销股数。
+    pub qty: i64,
+}
+
+/// 沪市 S 行只携带状态，没有委托方向。保留原始状态字节供宿主解释。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusRow {
+    pub symbol: Symbol,
+    pub time: u32,
+    pub seq: u64,
+    pub state: u8,
+}
+
+/// 文件中的逐笔记录。先区分业务类型，再将相应的数值行借给撮合与回调层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tick {
+    Order(OrderRow),
+    Trade(TradeRow),
+    Cancel(CancelRow),
+    Status(StatusRow),
+}
+
+/// 按固定列数切分原始字节，允许最后多一个空列。切片只在本次解析期间使用。
 #[inline]
-fn split_fields<const N: usize>(row: &[u8]) -> R<[BytesRef<'_>; N]> {
-    let mut fields = [BytesRef::new(&[]); N];
-    let mut rest = row.split(|&b| b == b',');
-    for value in &mut fields {
-        *value = BytesRef::new(rest.next().ok_or("L2 数据行列数不足")?);
+fn split_fields<const N: usize>(raw: &[u8]) -> R<[&[u8]; N]> {
+    let mut fields = [&[][..]; N];
+    let mut parts = raw.split(|&b| b == b',');
+    for field in &mut fields {
+        *field = parts.next().ok_or("L2 数据行列数不足")?;
     }
-    // 有的月份在末尾多写一个逗号。
-    if let Some(trailing) = rest.next()
-        && (!trailing.is_empty() || rest.next().is_some())
+    if let Some(tail) = parts.next()
+        && (!tail.is_empty() || parts.next().is_some())
     {
         return Err("L2 数据行列数过多".into());
     }
     Ok(fields)
 }
 
-/// `逐笔委托.csv` 的一条记录，共 10 列。委托编号与交易所委托号分别取值，委托类型和委托代码保留原文。
-/// 下列示例使用 09:30:01.000 的逐笔委托，变量名为 `order`。
-#[derive(Debug)]
-pub struct OrderRow<'a> {
-    /// 含市场的证券标识。直接取 `order.symbol` 得到 `symbol`，显示为 `000001.SZ`。
-    pub symbol: Symbol,
-    /// 源文件第二列的六位数字代码。`order.exchange_code` 为 `1_u32`，原文为 `000001`。
-    pub exchange_code: u32,
-    /// 自然日，格式为 `YYYYMMDD`。`*order.date` 得到 `20260105`（`u32`）。
-    pub date: DateRef<'a>,
-    /// 原文 `093001000` 表示 09:30:01.000。`*order.time` 得到 `93_001_000`（`u32`）。
-    pub time: TimeRef<'a>,
-    /// 文件中的委托编号，允许为零。`*order.order_seq` 得到 `0`（`u64`）。
-    pub order_seq: IdRef<'a>,
-    /// 交易所委托号，与委托编号分列保存。`*order.order_id` 得到 `1_053_226`（`u64`）。
-    pub order_id: IdRef<'a>,
-    /// 委托类型原文，样本中还出现过 `"A"`、`"D"`、`"S"`、`"1"`、`"U"`。`*order.order_type` 得到 `"0"`（`&str`）。
-    pub order_type: FlagRef<'a>,
-    /// 委托记录的代码标志。`*order.order_code` 得到 `"B"`（`&str`）。
-    pub order_code: FlagRef<'a>,
-    /// 委托价原值。`*order.order_price` 得到 `114_300`（`i64`）。
-    pub order_price: PriceRef<'a>,
-    /// 委托数量原值。`*order.order_qty` 得到 `600`（`i64`）。
-    pub order_qty: QtyRef<'a>,
+/// 原始行情数字直接转为整数，非法内容按零展示。盘口对必需的价量另做校验。
+#[inline]
+fn number<T: FromStr + Default>(field: &[u8]) -> T {
+    integer(field).unwrap_or_default()
 }
 
-impl<'a> OrderRow<'a> {
-    /// 标准 CSV 列序。流式读取器会核对表头，允许末尾多一个逗号。
+/// 沪市历史逐笔允许空白单号。未知的非空内容不能和匿名委托混用。
+#[inline]
+fn id(raw: &[u8]) -> R<u64> {
+    if raw.trim_ascii().is_empty() {
+        return Ok(0);
+    }
+    integer(raw).ok_or_else(|| format!("无效逐笔编号 {:?}", String::from_utf8_lossy(raw)).into())
+}
+
+/// 只接受明确的方向，防止将状态行或未知标志当作买单。
+#[inline]
+fn side(raw: &[u8]) -> R<Side> {
+    match raw {
+        b"B" => Ok(Side::Buy),
+        b"S" => Ok(Side::Sell),
+        _ => Err(format!("未知买卖方向 {raw:?}").into()),
+    }
+}
+
+impl Tick {
+    /// 读取委托文件中的新增、沪市撤单或状态行。
+    #[inline]
+    pub fn parse_order(raw: &[u8]) -> R<Self> {
+        Self::decode_order(raw, None)
+    }
+
+    /// 归并器已经校验本行时间，直接复用，避免再次解析时间列。
+    #[inline]
+    pub fn order_at(raw: &[u8], time: u32) -> R<Self> {
+        Self::decode_order(raw, Some(time))
+    }
+
+    /// 按市场解释新增类型，先分离沪市状态行，不能把 X、I、O、J 当作委托方向。
+    #[inline]
+    fn decode_order(raw: &[u8], at: Option<u32>) -> R<Self> {
+        let f = split_fields::<10>(raw)?;
+        let (symbol, exchange_code) = parse_symbols(f[0], f[1])?;
+        let time = at.unwrap_or_else(|| parse_time_bytes(f[3]).unwrap_or_default());
+        let seq = id(f[4])?;
+        if symbol.market == Market::SH && f[6] == b"S" {
+            return Ok(Self::Status(StatusRow {
+                symbol,
+                time,
+                seq,
+                state: f[7].first().copied().unwrap_or_default(),
+            }));
+        }
+        let date = parse_date(f[2]).unwrap_or_default();
+        let id = id(f[5])?;
+        let side = side(f[7])?;
+        let qty = number(f[9]);
+        let price = number(f[8]);
+        let kind = match (symbol.market, f[6]) {
+            (Market::SH, b"D") => {
+                return Ok(Self::Cancel(CancelRow {
+                    symbol,
+                    date,
+                    time,
+                    seq,
+                    id,
+                    side,
+                    price,
+                    qty,
+                }));
+            }
+            (Market::SH, b"A") | (Market::SZ, b"0" | b"2") => OrderType::Limit,
+            (Market::SZ, b"1") => OrderType::Market,
+            (Market::SZ, b"U") => OrderType::OwnBest,
+            _ => OrderType::Unknown,
+        };
+        Ok(Self::Order(OrderRow {
+            symbol,
+            exchange_code,
+            date,
+            time,
+            seq,
+            id,
+            kind,
+            side,
+            price,
+            qty,
+        }))
+    }
+
+    /// 读取成交文件中的真实成交或深市撤单。
+    #[inline]
+    pub fn parse_trade(raw: &[u8]) -> R<Self> {
+        Self::decode_trade(raw, None)
+    }
+
+    /// 复用本批已经解析的时间。深市 C 行以非零的那一侧确定母单号和方向。
+    #[inline]
+    pub fn trade_at(raw: &[u8], time: u32) -> R<Self> {
+        Self::decode_trade(raw, Some(time))
+    }
+
+    /// 成交文件的委托代码不代表主动方向，主动方只取 BS 标志。
+    #[inline]
+    fn decode_trade(raw: &[u8], at: Option<u32>) -> R<Self> {
+        let f = split_fields::<12>(raw)?;
+        let (symbol, exchange_code) = parse_symbols(f[0], f[1])?;
+        let time = at.unwrap_or_else(|| parse_time_bytes(f[3]).unwrap_or_default());
+        let date = parse_date(f[2]).unwrap_or_default();
+        let seq = id(f[4])?;
+        let ask_id = id(f[10])?;
+        let bid_id = id(f[11])?;
+        let price = number(f[8]);
+        let qty = number(f[9]);
+        if symbol.market == Market::SZ && f[5] == b"C" {
+            let (side, id) = match (bid_id, ask_id) {
+                (buy, 0) if buy != 0 => (Side::Buy, buy),
+                (0, sell) if sell != 0 => (Side::Sell, sell),
+                _ => return Err("深市撤单应当只有一个非零母单号".into()),
+            };
+            return Ok(Self::Cancel(CancelRow {
+                symbol,
+                date,
+                time,
+                seq,
+                id,
+                side,
+                price,
+                qty,
+            }));
+        }
+        Ok(Self::Trade(TradeRow {
+            symbol,
+            exchange_code,
+            date,
+            time,
+            seq,
+            bid_id,
+            ask_id,
+            aggressor: Aggressor::parse(f[7]),
+            price,
+            qty,
+        }))
+    }
+}
+
+impl OrderRow {
+    /// 委托文件的原始列序。
     pub const HEADER: &'static str =
         "万得代码,交易所代码,自然日,时间,委托编号,交易所委托号,委托类型,委托代码,委托价格,委托数量";
 
-    /// 解析不含换行符的委托行。列数和证券代码在这里检查，其他字段在取值时检查。
-    ///
-    /// ```
-    /// # fn main() -> tick_api::R {
-    /// use tick_api::rows::OrderRow;
-    /// let order = OrderRow::parse(b"000001.SZ,000001,20260105,093001000,0,1053226,0,B,114300,600")?;
-    /// let price: i64 = *order.order_price;
-    /// let qty: i64 = *order.order_qty;
-    /// assert_eq!((price, qty), (114_300, 600));
-    /// assert_eq!(order.order_type.to_value()?, "0");
-    /// # Ok(())
-    /// # }
-    /// ```
-    /// 委托号与交易所订单号分别保留，委托数量和价格在使用时转换。
-    #[inline]
-    pub fn parse(row: &'a [u8]) -> R<Self> {
-        let fields = split_fields::<10>(row)?;
-        let (symbol, exchange_code) = parse_symbols(fields[0].as_bytes(), fields[1].as_bytes())?;
-        // 本地回放与动态库使用相同的列序，不重复解析证券代码。
-        Ok(Self::from_fields(
-            symbol,
-            exchange_code,
-            fields[2..].try_into().unwrap(),
-        ))
-    }
-
-    /// 把每列的原始借用关联到字段类型，数字和文本都等到实际使用时才解析。
-    #[inline]
-    fn from_fields(symbol: Symbol, exchange_code: u32, fields: &[BytesRef<'a>; 8]) -> Self {
-        Self {
-            symbol,
-            exchange_code,
-            date: DateRef::new(fields[0]),
-            time: TimeRef::new(fields[1]),
-            order_seq: IdRef::new(fields[2]),
-            order_id: IdRef::new(fields[3]),
-            order_type: FlagRef::new(fields[4]),
-            order_code: FlagRef::new(fields[5]),
-            order_price: PriceRef::new(fields[6]),
-            order_qty: QtyRef::new(fields[7]),
+    /// 仅读取新增委托。处理整份委托文件时使用 Tick::parse_order 分流撤单和状态。
+    pub fn parse(raw: &[u8]) -> R<Self> {
+        match Tick::parse_order(raw)? {
+            Tick::Order(row) => Ok(row),
+            _ => Err("该行并非新增委托".into()),
         }
-    }
-
-    /// 只传原文指针和长度，缓存内容不会进入动态库接口。
-    #[inline]
-    pub fn input(&self) -> RowInput<'a, 8> {
-        RowInput {
-            symbol: self.symbol,
-            exchange_code: self.exchange_code,
-            fields: [
-                self.date.raw,
-                self.time.raw,
-                self.order_seq.raw,
-                self.order_id.raw,
-                self.order_type.raw,
-                self.order_code.raw,
-                self.order_price.raw,
-                self.order_qty.raw,
-            ],
-        }
-    }
-
-    /// 策略侧复用宿主已经切分好的列，建立本次回调的字段缓存。
-    #[inline]
-    pub(crate) fn from_input(input: &RowInput<'a, 8>) -> Self {
-        Self::from_fields(input.symbol, input.exchange_code, &input.fields)
     }
 }
 
-/// `逐笔成交.csv` 的一条记录，共 12 列。成交文件也可能含撤单记录。不要只按行数统计实际成交笔数。
-/// 下列示例使用 09:30:01.020 的逐笔成交，变量名为 `trade`。
-#[derive(Debug)]
-pub struct TradeRow<'a> {
-    /// 含市场的证券标识。直接取 `trade.symbol` 得到 `symbol`，显示为 `000001.SZ`。
-    pub symbol: Symbol,
-    /// 源文件第二列的六位数字代码。`trade.exchange_code` 为 `1_u32`，原文为 `000001`。
-    pub exchange_code: u32,
-    /// 自然日，格式为 `YYYYMMDD`。`*trade.date` 得到 `20260105`（`u32`）。
-    pub date: DateRef<'a>,
-    /// 原文 `093001020` 表示 09:30:01.020。`*trade.time` 得到 `93_001_020`（`u32`）。
-    pub time: TimeRef<'a>,
-    /// 该条逐笔记录的成交编号。`*trade.trade_seq` 得到 `1_055_757`（`u64`）。
-    pub trade_seq: IdRef<'a>,
-    /// 成交记录的代码标志，也可能为 `"C"` 或空串。`*trade.trade_code` 得到 `"0"`（`&str`）。
-    pub trade_code: FlagRef<'a>,
-    /// 成交文件中的委托代码，独立于逐笔委托文件中的同名列。`*trade.order_code` 得到 `"0"`（`&str`）。
-    pub order_code: FlagRef<'a>,
-    /// 买卖标志原文。`*trade.bs_flag` 得到 `"S"`（`&str`）。
-    pub bs_flag: FlagRef<'a>,
-    /// 逐笔成交价原值。`*trade.trade_price` 得到 `114_300`（`i64`）。
-    pub trade_price: PriceRef<'a>,
-    /// 逐笔成交数量原值。`*trade.trade_qty` 得到 `7_900`（`i64`）。
-    pub trade_qty: QtyRef<'a>,
-    /// 该条记录关联的卖方序号，保留零值。`*trade.ask_id` 得到 `1_055_756`（`u64`）。
-    pub ask_id: IdRef<'a>,
-    /// 该条记录关联的买方序号，保留零值。`*trade.bid_id` 得到 `828_756`（`u64`）。
-    pub bid_id: IdRef<'a>,
-}
-
-impl<'a> TradeRow<'a> {
-    /// 沪市无成交编号且价量也不完整的占位记录。单独缺编号不影响有效成交。
-    #[inline]
-    pub fn is_sh_placeholder(&self) -> R<bool> {
-        Ok(self.symbol.market == Market::SH
-            && self.trade_seq.or_zero()? == 0
-            && (matches!(self.trade_price.as_bytes().trim_ascii(), b"" | b"0")
-                || matches!(self.trade_qty.as_bytes().trim_ascii(), b"" | b"0")))
-    }
-
-    /// 标准 CSV 列序。流式读取器会核对表头，允许末尾多一个逗号。
+impl TradeRow {
+    /// 成交文件的原始列序。
     pub const HEADER: &'static str = "万得代码,交易所代码,自然日,时间,成交编号,成交代码,委托代码,BS标志,成交价格,成交数量,叫卖序号,叫买序号";
 
-    /// 解析不含换行符的成交行。相邻的两个逗号之间保留一个空字段。
-    ///
-    /// ```
-    /// # fn main() -> tick_api::R {
-    /// use tick_api::rows::TradeRow;
-    /// let trade = TradeRow::parse(b"600000.SH,600000,20260105,093002640,581711,,,S,124600,500,477348,453859")?;
-    /// assert_eq!(trade.trade_code.to_value()?, "");
-    /// assert_eq!(trade.bs_flag.to_value()?, "S");
-    /// assert_eq!(trade.time.as_bytes(), b"093002640");
-    /// assert_eq!(trade.time.to_value()?, 93_002_640_u32);
-    /// # Ok(())
-    /// # }
-    /// ```
-    /// 区分成交编号、买卖双方母单号，方向标志保留原值。
-    #[inline]
-    pub fn parse(row: &'a [u8]) -> R<Self> {
-        let fields = split_fields::<12>(row)?;
-        let (symbol, exchange_code) = parse_symbols(fields[0].as_bytes(), fields[1].as_bytes())?;
-        // 本地回放与动态库使用相同的列序，不重复解析证券代码。
-        Ok(Self::from_fields(
-            symbol,
-            exchange_code,
-            fields[2..].try_into().unwrap(),
-        ))
-    }
-
-    /// 把每列的原始借用关联到字段类型，数字和文本都等到实际使用时才解析。
-    #[inline]
-    fn from_fields(symbol: Symbol, exchange_code: u32, fields: &[BytesRef<'a>; 10]) -> Self {
-        Self {
-            symbol,
-            exchange_code,
-            date: DateRef::new(fields[0]),
-            time: TimeRef::new(fields[1]),
-            trade_seq: IdRef::new(fields[2]),
-            trade_code: FlagRef::new(fields[3]),
-            order_code: FlagRef::new(fields[4]),
-            bs_flag: FlagRef::new(fields[5]),
-            trade_price: PriceRef::new(fields[6]),
-            trade_qty: QtyRef::new(fields[7]),
-            ask_id: IdRef::new(fields[8]),
-            bid_id: IdRef::new(fields[9]),
+    /// 仅读取成交。处理整份成交文件时使用 Tick::parse_trade 分流深市撤单。
+    pub fn parse(raw: &[u8]) -> R<Self> {
+        match Tick::parse_trade(raw)? {
+            Tick::Trade(row) => Ok(row),
+            _ => Err("该行并非成交".into()),
         }
     }
 
-    /// 只传原文指针和长度，缓存内容不会进入动态库接口。
+    /// 沪市编号缺失且价量不完整的行只占位，编号为零但价量正常的成交仍然生效。
     #[inline]
-    pub fn input(&self) -> RowInput<'a, 10> {
-        RowInput {
-            symbol: self.symbol,
-            exchange_code: self.exchange_code,
-            fields: [
-                self.date.raw,
-                self.time.raw,
-                self.trade_seq.raw,
-                self.trade_code.raw,
-                self.order_code.raw,
-                self.bs_flag.raw,
-                self.trade_price.raw,
-                self.trade_qty.raw,
-                self.ask_id.raw,
-                self.bid_id.raw,
-            ],
-        }
-    }
-
-    /// 策略侧复用宿主已经切分好的列，建立本次回调的字段缓存。
-    #[inline]
-    pub(crate) fn from_input(input: &RowInput<'a, 10>) -> Self {
-        Self::from_fields(input.symbol, input.exchange_code, &input.fields)
+    pub fn is_sh_placeholder(&self) -> bool {
+        self.symbol.market == Market::SH && self.seq == 0 && (self.price == 0 || self.qty == 0)
     }
 }
 
-/// `行情.csv` 的一条记录，共 66 列。四组盘口数组的下标 0 至 9 对应一至十档，同档价格和数量使用相同下标。
-/// 下列示例使用 09:30:03.000 的行情快照，变量名为 `quote`。
-#[derive(Debug)]
-pub struct QuoteRow<'a> {
+/// 原始行情快照。所有数值在进入回调前已完成转换，十档下标从 0 开始。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct QuoteRow {
     /// 含市场的证券标识。直接取 `quote.symbol` 得到 `symbol`，显示为 `000001.SZ`。
     pub symbol: Symbol,
     /// 源文件第二列的六位数字代码。`quote.exchange_code` 为 `1_u32`，原文为 `000001`。
     pub exchange_code: u32,
-    /// 自然日，格式为 `YYYYMMDD`。`*quote.date` 得到 `20260105`（`u32`）。
-    pub date: DateRef<'a>,
-    /// 原文 `093003000` 表示 09:30:03.000。`*quote.time` 得到 `93_003_000`（`u32`）。
-    pub time: TimeRef<'a>,
-    /// 快照记录的成交价。`*quote.price` 得到 `114_400`（`i64`）。
-    pub price: PriceRef<'a>,
-    /// 快照成交量，允许负值，另见 `total_volume`。`*quote.volume` 得到 `288_700`（`i64`）。
-    pub volume: QtyRef<'a>,
-    /// 快照成交额原值，另见 `total_amount`。`*quote.amount` 得到 `3_301_481`（`i64`）。
-    pub amount: AmountRef<'a>,
-    /// 快照记录的成交笔数。`*quote.trade_count` 得到 `400`（`u64`）。
-    pub trade_count: CountRef<'a>,
-    /// IOPV 指标的原始整数。`*quote.iopv` 得到 `0`（`i64`）。
-    pub iopv: IndexRef<'a>,
-    /// 快照成交标志原文，空串与 `"0"` 有别。`*quote.trade_flag` 得到 `""`（`&str`）。
-    pub trade_flag: FlagRef<'a>,
-    /// 快照买卖标志原文，此处为空串。`*quote.bs_flag` 得到 `""`（`&str`）。
-    pub bs_flag: FlagRef<'a>,
-    /// 截至该快照的当日累计成交量。`*quote.total_volume` 得到 `762_850`（`i64`）。
-    pub total_volume: QtyRef<'a>,
-    /// 截至该快照的当日累计成交额。`*quote.total_amount` 得到 `8_717_770`（`i64`）。
-    pub total_amount: AmountRef<'a>,
-    /// 截至该快照的当日最高价。`*quote.high_price` 得到 `114_500`（`i64`）。
-    pub high_price: PriceRef<'a>,
-    /// 截至该快照的当日最低价。`*quote.low_price` 得到 `114_200`（`i64`）。
-    pub low_price: PriceRef<'a>,
-    /// 当日开盘价。`*quote.open_price` 得到 `114_200`（`i64`）。
-    pub open_price: PriceRef<'a>,
-    /// 文件给出的前收盘价。`*quote.prev_close` 得到 `114_100`（`i64`）。
-    pub prev_close: PriceRef<'a>,
-    /// 卖盘各档申报价格（`i64`）。`*quote.ask_prices[0]` 得到 `114_400`，第十档 `[9]` 为 `115_300`。
-    pub ask_prices: [PriceRef<'a>; 10],
-    /// 卖盘各档申报数量（`i64`）。`*quote.ask_sizes[0]` 得到 `47_600`，第十档 `[9]` 为 `214_100`。
-    pub ask_sizes: [QtyRef<'a>; 10],
-    /// 买盘各档申报价格（`i64`）。`*quote.bid_prices[0]` 得到 `114_300`，第十档 `[9]` 为 `113_400`。
-    pub bid_prices: [PriceRef<'a>; 10],
-    /// 买盘各档申报数量（`i64`）。`*quote.bid_sizes[0]` 得到 `388_300`，第十档 `[9]` 为 `279_400`。
-    pub bid_sizes: [QtyRef<'a>; 10],
-    /// 快照给出的卖方加权平均价。`*quote.weighted_ask` 得到 `118_500`（`i64`）。
-    pub weighted_ask: PriceRef<'a>,
-    /// 快照给出的买方加权平均价。`*quote.weighted_bid` 得到 `112_900`（`i64`）。
-    pub weighted_bid: PriceRef<'a>,
-    /// 快照给出的卖方总量，直接取原列。`*quote.total_ask` 得到 `13_043_275`（`i64`）。
-    pub total_ask: QtyRef<'a>,
-    /// 快照给出的买方总量，直接取原列。`*quote.total_bid` 得到 `9_702_750`（`i64`）。
-    pub total_bid: QtyRef<'a>,
-    /// 不加权指数原值。`*quote.unweighted_index` 得到 `0`（`i64`）。
-    pub unweighted_index: IndexRef<'a>,
-    /// 快照中的品种总数。`*quote.instruments` 得到 `0`（`u64`）。
-    pub instruments: CountRef<'a>,
-    /// 快照中的上涨品种数。`*quote.rising` 得到 `0`（`u64`）。
-    pub rising: CountRef<'a>,
-    /// 快照中的下跌品种数。`*quote.falling` 得到 `0`（`u64`）。
-    pub falling: CountRef<'a>,
-    /// 快照中的持平品种数。`*quote.unchanged` 得到 `0`（`u64`）。
-    pub unchanged: CountRef<'a>,
+    /// 自然日，格式为 `YYYYMMDD`。`quote.date` 得到 `20260105`（`u32`）。
+    pub date: u32,
+    /// 原文 `093003000` 表示 09:30:03.000。`quote.time` 得到 `93_003_000`（`u32`）。
+    pub time: u32,
+    /// 快照记录的成交价。`quote.price` 得到 `114_400`（`i64`）。
+    pub price: i64,
+    /// 快照成交量，允许负值，另见 `total_volume`。`quote.volume` 得到 `288_700`（`i64`）。
+    pub volume: i64,
+    /// 快照成交额原值，另见 `total_amount`。`quote.amount` 得到 `3_301_481`（`i64`）。
+    pub amount: i64,
+    /// 快照记录的成交笔数。`quote.trade_count` 得到 `400`（`u64`）。
+    pub trade_count: u64,
+    /// IOPV 指标的原始整数。`quote.iopv` 得到 `0`（`i64`）。
+    pub iopv: i64,
+    /// 原始成交标志首字节，缺失为 0，完整原文可从 ctx.raw 获取。
+    pub trade_flag: u8,
+    /// 快照的 BS 标志，缺失为 Unknown。
+    pub aggressor: Aggressor,
+    /// 截至该快照的当日累计成交量。`quote.total_volume` 得到 `762_850`（`i64`）。
+    pub total_volume: i64,
+    /// 截至该快照的当日累计成交额。`quote.total_amount` 得到 `8_717_770`（`i64`）。
+    pub total_amount: i64,
+    /// 截至该快照的当日最高价。`quote.high_price` 得到 `114_500`（`i64`）。
+    pub high_price: i64,
+    /// 截至该快照的当日最低价。`quote.low_price` 得到 `114_200`（`i64`）。
+    pub low_price: i64,
+    /// 当日开盘价。`quote.open_price` 得到 `114_200`（`i64`）。
+    pub open_price: i64,
+    /// 文件给出的前收盘价。`quote.prev_close` 得到 `114_100`（`i64`）。
+    pub prev_close: i64,
+    /// 卖盘各档申报价格（`i64`）。`quote.ask_prices[0]` 得到 `114_400`，第十档 `[9]` 为 `115_300`。
+    pub ask_prices: [i64; 10],
+    /// 卖盘各档申报数量（`i64`）。`quote.ask_sizes[0]` 得到 `47_600`，第十档 `[9]` 为 `214_100`。
+    pub ask_sizes: [i64; 10],
+    /// 买盘各档申报价格（`i64`）。`quote.bid_prices[0]` 得到 `114_300`，第十档 `[9]` 为 `113_400`。
+    pub bid_prices: [i64; 10],
+    /// 买盘各档申报数量（`i64`）。`quote.bid_sizes[0]` 得到 `388_300`，第十档 `[9]` 为 `279_400`。
+    pub bid_sizes: [i64; 10],
+    /// 快照给出的卖方加权平均价。`quote.weighted_ask` 得到 `118_500`（`i64`）。
+    pub weighted_ask: i64,
+    /// 快照给出的买方加权平均价。`quote.weighted_bid` 得到 `112_900`（`i64`）。
+    pub weighted_bid: i64,
+    /// 快照给出的卖方总量，直接取原列。`quote.total_ask` 得到 `13_043_275`（`i64`）。
+    pub total_ask: i64,
+    /// 快照给出的买方总量，直接取原列。`quote.total_bid` 得到 `9_702_750`（`i64`）。
+    pub total_bid: i64,
+    /// 不加权指数原值。`quote.unweighted_index` 得到 `0`（`i64`）。
+    pub unweighted_index: i64,
+    /// 快照中的品种总数。`quote.instruments` 得到 `0`（`u64`）。
+    pub instruments: u64,
+    /// 快照中的上涨品种数。`quote.rising` 得到 `0`（`u64`）。
+    pub rising: u64,
+    /// 快照中的下跌品种数。`quote.falling` 得到 `0`（`u64`）。
+    pub falling: u64,
+    /// 快照中的持平品种数。`quote.unchanged` 得到 `0`（`u64`）。
+    pub unchanged: u64,
+    /// 自第三列开始的数值异常位图，供离线核验区分缺失值和真实零值。
+    pub invalid_fields: u64,
 }
 
-impl<'a> QuoteRow<'a> {
-    /// 标准 CSV 列序。流式读取器会核对表头，允许末尾多一个逗号。
+/// 快照直接借用已解析的行，不再套任意生命周期参数。
+pub type Quote = QuoteRow;
+
+/// 快照的整数列解析失败时保留零值并记下列号，便于离线核验识别缺失数据。
+#[inline]
+fn quote_value<T: FromStr + Default>(f: &[&[u8]; 66], i: usize, invalid: &mut u64) -> T {
+    integer(f[i]).unwrap_or_else(|| {
+        *invalid |= 1 << (i - 2);
+        T::default()
+    })
+}
+
+impl QuoteRow {
+    /// 快照文件的原始列序。
     pub const HEADER: &'static str = "万得代码,交易所代码,自然日,时间,成交价,成交量,成交额,成交笔数,IOPV,成交标志,BS标志,当日累计成交量,当日成交额,最高价,最低价,开盘价,前收盘,申卖价1,申卖价2,申卖价3,申卖价4,申卖价5,申卖价6,申卖价7,申卖价8,申卖价9,申卖价10,申卖量1,申卖量2,申卖量3,申卖量4,申卖量5,申卖量6,申卖量7,申卖量8,申卖量9,申卖量10,申买价1,申买价2,申买价3,申买价4,申买价5,申买价6,申买价7,申买价8,申买价9,申买价10,申买量1,申买量2,申买量3,申买量4,申买量5,申买量6,申买量7,申买量8,申买量9,申买量10,加权平均叫卖价,加权平均叫买价,叫卖总量,叫买总量,不加权指数,品种总数,上涨品种数,下跌品种数,持平品种数";
 
-    /// 解析不含换行符的快照行。可只转换关注的档位，其他各档仍借用原行。
-    ///
-    /// ```
-    /// use tick_api::{R, rows::QuoteRow};
-    /// fn 买一价量(row: &[u8]) -> R<(i64, i64)> {
-    ///     let quote = QuoteRow::parse(row)?;
-    ///     Ok((*quote.bid_prices[0], *quote.bid_sizes[0]))
-    /// }
-    /// ```
-    /// 四组十档字段按原文件的卖价、卖量、买价、买量顺序借用。
+    /// 仅读取证券代码和前收盘，不解析十档，供关闭快照推送时初始化深市订单簿。
+    pub fn previous_close(raw: &[u8]) -> R<(Symbol, i64)> {
+        let mut fields = raw.split(|&c| c == b',');
+        let code = Symbol::parse(fields.next().ok_or("行情缺少代码")?)?;
+        let price = fields.nth(15).and_then(integer).ok_or("前收盘无效")?;
+        Ok((code, price))
+    }
+
+    /// 完整解析一张快照。金额、数量和价格沿用原始整数单位。
     #[inline]
-    pub fn parse(row: &'a [u8]) -> R<Self> {
-        let fields = split_fields::<66>(row)?;
-        let (symbol, exchange_code) = parse_symbols(fields[0].as_bytes(), fields[1].as_bytes())?;
-        // 本地回放与动态库使用相同的列序，不重复解析证券代码。
-        Ok(Self::from_fields(
+    pub fn parse(raw: &[u8]) -> R<Self> {
+        Self::decode(raw, None)
+    }
+
+    /// 复用宿主已校验的归并时间。
+    #[inline]
+    pub fn at(raw: &[u8], time: u32) -> R<Self> {
+        Self::decode(raw, Some(time))
+    }
+
+    /// 首两列为代码，数值字段从第三列开始，四组十档沿用原始顺序。
+    #[inline]
+    fn decode(raw: &[u8], at: Option<u32>) -> R<Self> {
+        let f = split_fields::<66>(raw)?;
+        let (symbol, exchange_code) = parse_symbols(f[0], f[1])?;
+        let mut invalid = 0u64;
+        let date = parse_date(f[2]).unwrap_or_else(|| {
+            invalid |= 1;
+            0
+        });
+        let time = at.or_else(|| parse_time_bytes(f[3])).unwrap_or_else(|| {
+            invalid |= 2;
+            0
+        });
+        Ok(Self {
             symbol,
             exchange_code,
-            fields[2..].try_into().unwrap(),
-        ))
-    }
+            date,
+            time,
+            price: quote_value(&f, 4, &mut invalid),
+            volume: quote_value(&f, 5, &mut invalid),
+            amount: quote_value(&f, 6, &mut invalid),
+            trade_count: quote_value(&f, 7, &mut invalid),
+            iopv: quote_value(&f, 8, &mut invalid),
+            trade_flag: f[9].first().copied().unwrap_or_default(),
+            aggressor: Aggressor::parse(f[10]),
+            total_volume: quote_value(&f, 11, &mut invalid),
+            total_amount: quote_value(&f, 12, &mut invalid),
+            high_price: quote_value(&f, 13, &mut invalid),
+            low_price: quote_value(&f, 14, &mut invalid),
+            open_price: quote_value(&f, 15, &mut invalid),
+            prev_close: quote_value(&f, 16, &mut invalid),
+            ask_prices: std::array::from_fn(|j| quote_value(&f, 17 + j, &mut invalid)),
+            ask_sizes: std::array::from_fn(|j| quote_value(&f, 27 + j, &mut invalid)),
+            bid_prices: std::array::from_fn(|j| quote_value(&f, 37 + j, &mut invalid)),
+            bid_sizes: std::array::from_fn(|j| quote_value(&f, 47 + j, &mut invalid)),
+            weighted_ask: quote_value(&f, 57, &mut invalid),
+            weighted_bid: quote_value(&f, 58, &mut invalid),
+            total_ask: quote_value(&f, 59, &mut invalid),
+            total_bid: quote_value(&f, 60, &mut invalid),
+            unweighted_index: quote_value(&f, 61, &mut invalid),
+            instruments: quote_value(&f, 62, &mut invalid),
+            rising: quote_value(&f, 63, &mut invalid),
+            falling: quote_value(&f, 64, &mut invalid),
+            unchanged: quote_value(&f, 65, &mut invalid),
 
-    /// 把每列的原始借用关联到字段类型，数字和文本都等到实际使用时才解析。
-    #[inline]
-    fn from_fields(symbol: Symbol, exchange_code: u32, fields: &[BytesRef<'a>; 64]) -> Self {
-        Self {
-            symbol,
-            exchange_code,
-            date: DateRef::new(fields[0]),
-            time: TimeRef::new(fields[1]),
-            price: PriceRef::new(fields[2]),
-            volume: QtyRef::new(fields[3]),
-            amount: AmountRef::new(fields[4]),
-            trade_count: CountRef::new(fields[5]),
-            iopv: IndexRef::new(fields[6]),
-            trade_flag: FlagRef::new(fields[7]),
-            bs_flag: FlagRef::new(fields[8]),
-            total_volume: QtyRef::new(fields[9]),
-            total_amount: AmountRef::new(fields[10]),
-            high_price: PriceRef::new(fields[11]),
-            low_price: PriceRef::new(fields[12]),
-            open_price: PriceRef::new(fields[13]),
-            prev_close: PriceRef::new(fields[14]),
-            ask_prices: std::array::from_fn(|level| PriceRef::new(fields[15 + level])),
-            ask_sizes: std::array::from_fn(|level| QtyRef::new(fields[25 + level])),
-            bid_prices: std::array::from_fn(|level| PriceRef::new(fields[35 + level])),
-            bid_sizes: std::array::from_fn(|level| QtyRef::new(fields[45 + level])),
-            weighted_ask: PriceRef::new(fields[55]),
-            weighted_bid: PriceRef::new(fields[56]),
-            total_ask: QtyRef::new(fields[57]),
-            total_bid: QtyRef::new(fields[58]),
-            unweighted_index: IndexRef::new(fields[59]),
-            instruments: CountRef::new(fields[60]),
-            rising: CountRef::new(fields[61]),
-            falling: CountRef::new(fields[62]),
-            unchanged: CountRef::new(fields[63]),
-        }
-    }
-
-    /// 只传原文指针和长度，缓存内容不会进入动态库接口。
-    #[inline]
-    pub fn input(&self) -> RowInput<'a, 64> {
-        let mut fields = [BytesRef::new(&[]); 64];
-        fields[..15].copy_from_slice(&[
-            self.date.raw,
-            self.time.raw,
-            self.price.raw,
-            self.volume.raw,
-            self.amount.raw,
-            self.trade_count.raw,
-            self.iopv.raw,
-            self.trade_flag.raw,
-            self.bs_flag.raw,
-            self.total_volume.raw,
-            self.total_amount.raw,
-            self.high_price.raw,
-            self.low_price.raw,
-            self.open_price.raw,
-            self.prev_close.raw,
-        ]);
-        // 前十五个字段之后依次是卖价、卖量、买价、买量，整组借用原始字节范围。
-        fields[15..25].copy_from_slice(&self.ask_prices.each_ref().map(|v| v.raw));
-        fields[25..35].copy_from_slice(&self.ask_sizes.each_ref().map(|v| v.raw));
-        fields[35..45].copy_from_slice(&self.bid_prices.each_ref().map(|v| v.raw));
-        fields[45..55].copy_from_slice(&self.bid_sizes.each_ref().map(|v| v.raw));
-        fields[55..].copy_from_slice(&[
-            self.weighted_ask.raw,
-            self.weighted_bid.raw,
-            self.total_ask.raw,
-            self.total_bid.raw,
-            self.unweighted_index.raw,
-            self.instruments.raw,
-            self.rising.raw,
-            self.falling.raw,
-            self.unchanged.raw,
-        ]);
-        RowInput {
-            symbol: self.symbol,
-            exchange_code: self.exchange_code,
-            fields,
-        }
-    }
-
-    /// 策略侧复用宿主已经切分好的列，建立本次回调的字段缓存。
-    #[inline]
-    pub(crate) fn from_input(input: &RowInput<'a, 64>) -> Self {
-        Self::from_fields(input.symbol, input.exchange_code, &input.fields)
+            invalid_fields: invalid,
+        })
     }
 }
 
@@ -795,166 +648,130 @@ impl<'a> QuoteRow<'a> {
 mod tests {
     use super::*;
 
-    /// 原行、数值和错误独立缓存。首次读取一个字段不得顺带解析其他列。
+    /// 数值行脱离原始缓冲区后仍可读取；市场和六位字符串表示保持不变。
     #[test]
-    fn deref_parses_independent_fields_once() -> R {
-        let raw = b"600000.SH,600000,20260105,093001000,0,00056,A,B,124600,bad";
-        let order = OrderRow::parse(raw)?;
-        assert_eq!(order.order_id.as_bytes(), b"00056");
-        assert!(order.order_id.parsed.get().is_none());
-        assert_eq!(*order.order_id, 56);
-        let value = &*order.order_id;
-        assert!(std::ptr::eq(value, &*order.order_id));
-        assert!(order.order_price.parsed.get().is_none());
-        assert!(order.order_qty.parsed.get().is_none());
-        // 宽松读取的零值不会覆盖严格校验结果，反向调用顺序同样成立。
-        assert_eq!(*order.order_qty, 0);
-        assert!(order.order_qty.to_value().is_err());
-        assert_eq!(order.order_seq.to_value()?, 0);
-        assert_eq!(*order.order_seq, 0);
-        let flag = FlagRef::new(BytesRef::new(&[0xff]));
-        assert!(flag.to_value().is_err());
-        assert_eq!(*flag, "");
-        let time = TimeRef::new(BytesRef::new(b"246000000"));
-        assert_eq!(*time, 0);
-        assert!(time.to_value().is_err());
-        assert_eq!(*DateRef::new(BytesRef::new(b"")), 0);
-        assert_eq!(*IdRef::new(BytesRef::new(b"18446744073709551616")), 0);
-        assert_eq!(*AmountRef::new(BytesRef::new(b"9223372036854775808")), 0);
-        assert_eq!(*QtyRef::new(BytesRef::new(b"-200")), -200);
-        Ok(())
-    }
-
-    /// 跨库传递只借用各列原文字节，十档和全部其他字段必须与原 CSV 顺序一致。
-    #[test]
-    fn wire_fields_preserve_all_columns() -> R {
-        // 逐列核对字节地址和长度，确认传入时没有复制或重排字段。
-        fn check<const N: usize>(raw: &[u8], input: &RowInput<'_, N>) {
-            let fields: Vec<_> = raw.split(|v| *v == b',').skip(2).collect();
-            assert_eq!(fields.len(), N);
-            for (wire, expected) in input.fields.iter().zip(fields) {
-                assert!(std::ptr::eq(wire.as_bytes(), expected));
-            }
-        }
-        let order = b"600000.SH,600000,20260105,093001000,0,00056,A,B,124600,100";
-        check(order, &OrderRow::parse(order)?.input());
-        let trade = b"000001.SZ,000001,20260105,093001010,99,0,0,B,114300,100,1,3";
-        check(trade, &TradeRow::parse(trade)?.input());
-        let values = (2..66).map(|v| v.to_string()).collect::<Vec<_>>().join(",");
-        let quote = format!("000001.SZ,000001,{values}");
-        let row = QuoteRow::parse(quote.as_bytes())?;
-        let input = row.input();
-        check(quote.as_bytes(), &input);
-        let restored = QuoteRow::from_input(&input);
-        assert_eq!(*restored.bid_prices[0], 37);
-        assert_eq!(*restored.ask_sizes[9], 36);
-        assert_eq!(*restored.unchanged, 65);
-        assert!(restored.bid_sizes[0].parsed.get().is_none());
-        Ok(())
-    }
-
-    // 验证代码带市场可脱离原行并恢复前导零。
-    #[test]
-    fn symbol_owned_and_padded() -> R {
-        let code = {
-            let row = b"000001.SZ,000001,20260630,91500020,1387,C,0,,0,100,0,1386,".to_vec();
-            let trade = TradeRow::parse(&row)?;
-            assert_eq!(trade.exchange_code, 1);
-            trade.symbol
+    fn owned_numbers() -> R {
+        let o = {
+            let bytes = b"600000.SH,600000,20260105,091500000,0,74,A,B,103800,100".to_vec();
+            OrderRow::parse(&bytes)?
         };
-        assert_eq!(code.market, Market::SZ);
-        assert_eq!(code.code, 1);
-        assert_eq!(code.to_string(), "000001.SZ");
-        assert_ne!(code, Symbol::parse(b"000001.SH")?);
-        for invalid_code in ["", "00001.SZ", "0000X1.SH", "000001", "000001.XY"] {
-            assert!(Symbol::parse(invalid_code.as_bytes()).is_err());
+        assert_eq!(
+            (o.symbol.to_string(), o.exchange_code),
+            ("600000.SH".into(), 600000)
+        );
+        assert_eq!((o.date, o.time, o.seq, o.id), (20260105, 91_500_000, 0, 74));
+        assert_eq!(
+            (o.kind, o.side, o.price, o.qty),
+            (OrderType::Limit, Side::Buy, 103800, 100)
+        );
+        assert_eq!(Symbol::parse(b"000001.SZ")?.to_string(), "000001.SZ");
+        for code in ["", "00001.SZ", "0000A1.SH", "000001", "000001.XY"] {
+            assert!(Symbol::parse(code.as_bytes()).is_err());
         }
         Ok(())
     }
 
-    // 验证委托字段借用原行按需转换。
+    /// 沪市状态行不能被派发为买卖，沪市空序号与空母单号按零处理。
     #[test]
-    fn order_borrows_fields() -> R {
-        let raw = b"600000.SH,600000,20260105,091500000,0,74,A,B,103800,100";
-        let order = OrderRow::parse(raw)?;
-        assert_eq!(order.symbol.market, Market::SH);
-        assert_eq!(
-            order.order_qty.as_bytes().as_ptr(),
-            raw[raw.len() - 3..].as_ptr()
-        );
-        assert_eq!(order.date.to_value()?, 20260105);
-        assert_eq!(order.time.to_value()?, 91_500_000);
-        assert_eq!(order.time.as_bytes(), b"091500000");
-        assert_eq!(order.order_id.to_value()?, 74);
-        assert_eq!(order.order_type.to_value()?, "A");
-        assert_eq!(
-            order.order_price.to_value()? * order.order_qty.to_value()?,
-            10_380_000
-        );
-        assert!(OrderRow::parse(b"a,b,c").is_err());
-        assert!(OrderRow::parse(b"600000.SH,600000,c,d,e,f,g,h,i,j,k").is_err());
+    fn sh_messages() -> R {
+        let Tick::Status(status) =
+            Tick::parse_order(b"600000.SH,600000,20260105,91500000,,,S,X,,")?
+        else {
+            panic!("缺少状态行")
+        };
+        assert_eq!(status.state, b'X');
+        let row = OrderRow::parse(b"600000.SH,600000,20260105,91500000,, ,A,S,103800,100,")?;
+        assert_eq!((row.seq, row.id, row.side), (0, 0, Side::Sell));
+        assert!(OrderRow::parse(b"600000.SH,600000,20260105,91500000,,,A,?,103800,100").is_err());
         Ok(())
     }
 
-    // 验证沪深成交标志不归一化。
+    /// 深市 1 只表明市价类型，不能把它直接推断成对手方最优。
     #[test]
-    fn flags_preserved() -> R {
-        let trade =
-            TradeRow::parse(b"000001.SZ,000001,20260630,91500020,1387,\0, ,,0,100,0,1386,")?;
-        assert_eq!(trade.trade_code.to_value()?, "\0");
-        assert_eq!(trade.order_code.to_value()?, " ");
-        assert_eq!(trade.bs_flag.to_value()?, "");
-        assert_eq!(trade.ask_id.to_value()?, 0);
-        assert_eq!(trade.bid_id.to_value()?, 1386);
-        assert_eq!(trade.time.to_value()?, 91_500_020);
+    fn sz_pricing() -> R {
+        for (ty, kind) in [
+            ("0", OrderType::Limit),
+            ("2", OrderType::Limit),
+            ("1", OrderType::Market),
+            ("U", OrderType::OwnBest),
+            ("?", OrderType::Unknown),
+        ] {
+            let raw = format!("000001.SZ,000001,20260105,093000000,0,1,{ty},S,10000,50");
+            let row = OrderRow::parse(raw.as_bytes())?;
+            assert_eq!(row.kind, kind);
+            assert_eq!(row.side, Side::Sell);
+        }
         Ok(())
     }
 
-    // 验证快照十档列位置及负数。
+    /// 主动方向对照 BS 列，集合无方向以及缺少编号的真实成交都要保留。
+    #[test]
+    fn trade_direction() -> R {
+        for (bs, aggressor) in [
+            ("B", Aggressor::Buy),
+            ("S", Aggressor::Sell),
+            (" ", Aggressor::Unknown),
+            ("N", Aggressor::Unknown),
+            ("", Aggressor::Unknown),
+            ("\0", Aggressor::Unknown),
+        ] {
+            let raw = format!("600000.SH,600000,20260105,093000000,,0,0,{bs},12300,140,12,17");
+            let row = TradeRow::parse(raw.as_bytes())?;
+            assert_eq!(
+                (row.seq, row.aggressor, row.ask_id, row.bid_id),
+                (0, aggressor, 12, 17)
+            );
+            assert!(!row.is_sh_placeholder());
+        }
+        Ok(())
+    }
+
+    /// 检查字段对齐、有符号股数、累计金额以及只取首行前收的专用路径。
     #[test]
     fn quote_depth_and_negatives() -> R {
-        let mut fields = (0..66).map(|i| i.to_string()).collect::<Vec<_>>();
-        fields[0] = "588000.SZ".into();
-        fields[1] = "588000".into();
-        fields[5] = "-4291663196".into();
-        fields[12] = "5632691456".into();
-        let raw = fields.join(",");
-        let quote = QuoteRow::parse(raw.as_bytes())?;
-        assert_eq!(quote.volume.to_value()?, -4_291_663_196);
-        assert_eq!(quote.total_amount.to_value()?, 5_632_691_456);
-        assert_eq!(quote.ask_prices[0].to_value()?, 17);
-        assert_eq!(quote.ask_sizes[9].to_value()?, 36);
-        assert_eq!(quote.bid_prices[0].to_value()?, 37);
-        assert_eq!(quote.bid_sizes[9].to_value()?, 56);
-        assert_eq!(quote.unchanged.to_value()?, 65);
+        let mut f = (0..66).map(|i| i.to_string()).collect::<Vec<_>>();
+        f[0] = "588000.SZ".into();
+        f[1] = "588000".into();
+        f[2] = "20260105".into();
+        f[5] = "-4291663196".into();
+        f[12] = "5632691456".into();
+        let raw = f.join(",");
+        let q = Quote::parse(raw.as_bytes())?;
+        assert_eq!(q.volume, -4_291_663_196);
+        assert_eq!(q.total_amount, 5_632_691_456);
+        assert_eq!(
+            (
+                q.ask_prices[0],
+                q.ask_sizes[9],
+                q.bid_prices[0],
+                q.bid_sizes[9],
+                q.unchanged
+            ),
+            (17, 36, 37, 56, 65)
+        );
+        assert_eq!(q.invalid_fields, 0);
+        assert_eq!(QuoteRow::previous_close(raw.as_bytes())?, (q.symbol, 16));
+        f[4] = "bad".into();
+        f[65] = "-1".into();
+        let q = QuoteRow::parse(f.join(",").as_bytes())?;
+        assert_eq!(
+            (q.price, q.unchanged, q.invalid_fields),
+            (0, 0, (1 << 2) | (1u64 << 63))
+        );
         Ok(())
     }
 
-    // 验证未用列不提前转换且错误值不默认为零。
+    /// 校验列数与越界整数，空价格可用于无报价消息。
     #[test]
-    fn lazy_parse_errors() -> R {
-        let order = OrderRow::parse(
+    fn malformed_columns() -> R {
+        assert!(OrderRow::parse(b"a,b,c").is_err());
+        assert!(OrderRow::parse(b"600000.SH,600000,c,d,e,f,g,h,i,j,k").is_err());
+        let row = OrderRow::parse(
             b"600000.SH,600000,20260105,096000000,0,18446744073709551615,A,B,bad,",
         )?;
-        assert_eq!(order.order_id.to_value()?, u64::MAX);
-        assert_eq!(order.order_price.as_bytes(), b"bad");
-        assert!(order.order_price.to_value().is_err());
-        assert!(order.order_qty.to_value().is_err());
-        assert!(order.time.to_value().is_err());
-        assert!(
-            IdRef::new(BytesRef::new(b"18446744073709551616"))
-                .to_value()
-                .is_err()
-        );
-        assert!(
-            AmountRef::new(BytesRef::new(b"9223372036854775808"))
-                .to_value()
-                .is_err()
-        );
-        assert_eq!(
-            QtyRef::new(BytesRef::new(b"-9223372036854775808")).to_value()?,
-            i64::MIN
-        );
+        assert_eq!((row.id, row.time, row.price, row.qty), (u64::MAX, 0, 0, 0));
+        assert_eq!(integer::<u64>(b"18446744073709551616"), None);
+        assert_eq!(integer::<i64>(b"-9223372036854775808"), Some(i64::MIN));
         Ok(())
     }
 }

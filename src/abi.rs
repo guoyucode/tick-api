@@ -148,39 +148,26 @@ pub enum Lifecycle {
 /// 逐笔参数只借用明确的行字段和盘口查询入口。Context 独立提供事件信息及交易能力。
 #[repr(C)]
 pub struct MarketCallbacks {
-    pub on_order: for<'a> unsafe extern "C" fn(
-        Instance,
-        &'a Context<'a>,
-        &'a RowInput<'a, 8>,
-        Option<&'a BookSource<'a>>,
-    ) -> i32,
-    pub on_trade: for<'a> unsafe extern "C" fn(
-        Instance,
-        &'a Context<'a>,
-        &'a RowInput<'a, 10>,
-        Option<&'a BookSource<'a>>,
-    ) -> i32,
-    pub on_cancel: for<'a> unsafe extern "C" fn(
-        Instance,
-        &'a Context<'a>,
-        &'a CancelInput<'a>,
-        Option<&'a BookSource<'a>>,
-    ) -> i32,
-    pub on_quote:
-        for<'a> unsafe extern "C" fn(Instance, &'a Context<'a>, &'a RowInput<'a, 64>) -> i32,
+    pub on_order:
+        unsafe extern "C" fn(Instance, &Context, &OrderRow, Option<&OrderBookView>) -> i32,
+    pub on_trade:
+        unsafe extern "C" fn(Instance, &Context, &TradeRow, Option<&OrderBookView>) -> i32,
+    pub on_cancel:
+        unsafe extern "C" fn(Instance, &Context, &CancelRow, Option<&OrderBookView>) -> i32,
+    pub on_quote: unsafe extern "C" fn(Instance, &Context, &QuoteRow) -> i32,
     /// 只读盘口由宿主持有，在本次同步回调结束前有效。
-    pub on_orderbook: unsafe extern "C" fn(Instance, &Context<'_>, &OrderBookView) -> i32,
+    pub on_orderbook: unsafe extern "C" fn(Instance, &Context, &OrderBookView) -> i32,
 }
 
 /// 交易回报单独成组，避免把策略本身的委托和市场逐笔混用。
 #[repr(C)]
 pub struct TradeCallbacks {
-    pub on_order_update: unsafe extern "C" fn(Instance, &Context<'_>, &OrderUpdate) -> i32,
-    pub on_execution: unsafe extern "C" fn(Instance, &Context<'_>, &Execution) -> i32,
-    pub on_cancel_update: unsafe extern "C" fn(Instance, &Context<'_>, &CancelUpdate) -> i32,
-    pub on_position: unsafe extern "C" fn(Instance, &Context<'_>, &Position) -> i32,
-    pub on_account: unsafe extern "C" fn(Instance, &Context<'_>, &Account) -> i32,
-    pub on_trade_error: unsafe extern "C" fn(Instance, &Context<'_>, &TradeError) -> i32,
+    pub on_order_update: unsafe extern "C" fn(Instance, &Context, &OrderUpdate) -> i32,
+    pub on_execution: unsafe extern "C" fn(Instance, &Context, &Execution) -> i32,
+    pub on_cancel_update: unsafe extern "C" fn(Instance, &Context, &CancelUpdate) -> i32,
+    pub on_position: unsafe extern "C" fn(Instance, &Context, &Position) -> i32,
+    pub on_account: unsafe extern "C" fn(Instance, &Context, &Account) -> i32,
+    pub on_trade_error: unsafe extern "C" fn(Instance, &Context, &TradeError) -> i32,
 }
 
 /// 只由对应 DLL 的适配函数还原，宿主不得解引用或自行释放。
@@ -200,7 +187,7 @@ pub struct PluginApi {
     name: BytesRef<'static>,
     /// 随同名称读取的模拟开户本金，单位为元。
     initial_cash: i64,
-    pub lifecycle: unsafe extern "C" fn(Instance, &Context<'_>, Lifecycle) -> i32,
+    pub lifecycle: unsafe extern "C" fn(Instance, &Context, Lifecycle) -> i32,
     pub market: MarketCallbacks,
     pub trade: TradeCallbacks,
 }
@@ -278,7 +265,7 @@ unsafe fn invoke<S: Strategy>(instance: Instance, f: impl FnOnce(&S) -> R) -> i3
 /// 生命周期只在个股起止、交易日边界和动态库交接时分派。
 unsafe extern "C" fn lifecycle<S: Strategy>(
     instance: Instance,
-    ctx: &Context<'_>,
+    ctx: &Context,
     stage: Lifecycle,
 ) -> i32 {
     unsafe {
@@ -297,112 +284,107 @@ unsafe extern "C" fn lifecycle<S: Strategy>(
     }
 }
 
-/// 市场新增委托。按需用 order.orderbook() 查看更新后的盘口。
-unsafe extern "C" fn on_order<'a, S: Strategy>(
+/// 以两个借用关联委托和十档，直接复用宿主的行数据。
+unsafe extern "C" fn on_order<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    input: &'a RowInput<'a, 8>,
-    book: Option<&'a BookSource<'a>>,
+    ctx: &Context,
+    row: &OrderRow,
+    book: Option<&OrderBookView>,
 ) -> i32 {
-    let row = OrderRow::from_input(input);
-    let event = Order::new(&row, book);
+    let event = Order::new(row, book);
     unsafe { invoke::<S>(instance, |s| s.on_order(ctx, &event)) }
 }
 
-/// 市场逐笔成交。按需用 trade.orderbook() 查看当前盘口。
-unsafe extern "C" fn on_trade<'a, S: Strategy>(
+/// 以两个借用关联成交和十档，直接复用宿主的行数据。
+unsafe extern "C" fn on_trade<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    input: &'a RowInput<'a, 10>,
-    book: Option<&'a BookSource<'a>>,
+    ctx: &Context,
+    row: &TradeRow,
+    book: Option<&OrderBookView>,
 ) -> i32 {
-    let row = TradeRow::from_input(input);
-    let event = Trade::new(&row, book);
+    let event = Trade::new(row, book);
     unsafe { invoke::<S>(instance, |s| s.on_trade(ctx, &event)) }
 }
 
-/// 沪市 D 和深市 C 均从这里接收，cancel.orderbook() 已反映撤单后的余量。
-unsafe extern "C" fn on_cancel<'a, S: Strategy>(
+/// 以两个借用关联撤单和十档，直接复用宿主的行数据。
+unsafe extern "C" fn on_cancel<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    input: &'a CancelInput<'a>,
-    book: Option<&'a BookSource<'a>>,
+    ctx: &Context,
+    row: &CancelRow,
+    book: Option<&OrderBookView>,
 ) -> i32 {
-    let row = CancelRow::from_input(input);
-    let event = Cancel::new(&row, book);
+    let event = Cancel::new(row, book);
     unsafe { invoke::<S>(instance, |s| s.on_cancel(ctx, &event)) }
 }
 
-/// 行情快照直接借用原行，不替代逐笔合成的盘口。
-unsafe extern "C" fn on_quote<'a, S: Strategy>(
+/// 快照直接传引用，所有策略共享宿主已解析的十档。
+unsafe extern "C" fn on_quote<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    input: &'a RowInput<'a, 64>,
+    ctx: &Context,
+    row: &QuoteRow,
 ) -> i32 {
-    let row = QuoteRow::from_input(input);
-    unsafe { invoke::<S>(instance, |s| s.on_quote(ctx, &row)) }
+    unsafe { invoke::<S>(instance, |s| s.on_quote(ctx, row)) }
 }
 
-/// 将宿主借出的合成盘口直接交给策略，避免复制十档或重新解析逐笔。
+/// 独立盘口和逐笔查询都借用同一份十档，策略无法修改宿主的盘口。
 unsafe extern "C" fn on_orderbook<S: Strategy>(
     instance: Instance,
-    ctx: &Context<'_>,
+    ctx: &Context,
     book: &OrderBookView,
 ) -> i32 {
-    // SAFETY: 实例和处理函数由同一份函数表绑定，宿主在调用期间保持十档有效。
     unsafe { invoke::<S>(instance, |s| s.on_orderbook(ctx, book)) }
 }
 
 /// 本策略的委托状态变更，含累计成交量。
-unsafe extern "C" fn on_order_update<'a, S: Strategy>(
+unsafe extern "C" fn on_order_update<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    row: &'a OrderUpdate,
+    ctx: &Context,
+    row: &OrderUpdate,
 ) -> i32 {
     unsafe { invoke::<S>(instance, |s| s.on_order_update(ctx, row)) }
 }
 
 /// 本策略单次成交，和市场逐笔成交分开处理。
-unsafe extern "C" fn on_execution<'a, S: Strategy>(
+unsafe extern "C" fn on_execution<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    row: &'a Execution,
+    ctx: &Context,
+    row: &Execution,
 ) -> i32 {
     unsafe { invoke::<S>(instance, |s| s.on_execution(ctx, row)) }
 }
 
 /// 本策略成功撤销的剩余数量。
-unsafe extern "C" fn on_cancel_update<'a, S: Strategy>(
+unsafe extern "C" fn on_cancel_update<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    row: &'a CancelUpdate,
+    ctx: &Context,
+    row: &CancelUpdate,
 ) -> i32 {
     unsafe { invoke::<S>(instance, |s| s.on_cancel_update(ctx, row)) }
 }
 
 /// 当前证券的总持仓与可卖股数。
-unsafe extern "C" fn on_position<'a, S: Strategy>(
+unsafe extern "C" fn on_position<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    row: &'a Position,
+    ctx: &Context,
+    row: &Position,
 ) -> i32 {
     unsafe { invoke::<S>(instance, |s| s.on_position(ctx, row)) }
 }
 
 /// 本策略的资金变化，单位为万分之一元。
-unsafe extern "C" fn on_account<'a, S: Strategy>(
+unsafe extern "C" fn on_account<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    row: &'a Account,
+    ctx: &Context,
+    row: &Account,
 ) -> i32 {
     unsafe { invoke::<S>(instance, |s| s.on_account(ctx, row)) }
 }
 
 /// 交易通道拒绝请求时附带宿主订单号与错误码。
-unsafe extern "C" fn on_trade_error<'a, S: Strategy>(
+unsafe extern "C" fn on_trade_error<S: Strategy>(
     instance: Instance,
-    ctx: &'a Context<'a>,
-    row: &'a TradeError,
+    ctx: &Context,
+    row: &TradeError,
 ) -> i32 {
     unsafe { invoke::<S>(instance, |s| s.on_trade_error(ctx, row)) }
 }
