@@ -97,7 +97,7 @@ impl<'a> Context<'a> {
         self.submit(Side::Buy, price, qty)
     }
     /// 按日初净值的目标比例买入。价格单位万分之一元，weight 取 (0, 1]，例如 0.1 代表 10%。
-    /// 按日初可用现金限制预算，向下取整到 100 股。当日已受理买入笔数上限为 0 时不限。
+    /// 先向下取整到 100 股，日初预算或可用余额不足则整单拒绝。当日已受理买入笔数上限为 0 时不限。
     pub fn buy_by_weight(&self, price: i64, weight: f64, max_daily_buys: u32) -> R<u64> {
         // SAFETY: 宿主同步使用当前股票的会话，返回 0 表示请求未受理。
         let id = unsafe { (self.host.buy_by_weight)(self.handle, price, weight, max_daily_buys) };
@@ -158,7 +158,7 @@ pub enum Lifecycle {
     Unload,
 }
 
-/// 逐笔参数只借用明确的行字段和盘口查询入口。Context 独立提供事件信息及交易能力。
+/// 逐笔参数借用宿主解码好的数值行和可选的当前十档。Context 独立提供事件信息及交易能力。
 #[repr(C)]
 pub struct MarketCallbacks {
     pub on_order:

@@ -1,4 +1,4 @@
-//! tick-backtest 和策略 DLL 共用的接口。按回调借用行情，转换错误只在本模块所在的进程映像内处理。
+//! tick-backtest 和策略 DLL 共用的接口。宿主统一解析数值行，回调期间策略只借用数据。
 #[path = "rows.rs"]
 pub mod rows;
 pub type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

@@ -84,13 +84,13 @@ pub trait Strategy: Sync + 'static {
         Ok(())
     }
 
-    /// 行情快照直接借用原行，不替代逐笔合成的盘口。
+    /// 行情快照直接借用数值行，原始字节从 ctx.raw 读取。
     fn on_quote(&self, _ctx: &Context, _quote: &Quote) -> R {
         Ok(())
     }
 
     /// 独立推送本股合成盘口，关闭委托、成交和快照推送仍然有效。
-    /// 同条逐笔先回调原行，再以相同的事件号借出更新后的十档。盘口回调的 ctx.raw 为空。
+    /// 同条逐笔先回调数值行，再以相同的事件号借出更新后的十档。盘口回调的 ctx.raw 为空。
     fn on_orderbook(&self, _ctx: &Context, _book: &OrderBookView) -> R {
         Ok(())
     }
