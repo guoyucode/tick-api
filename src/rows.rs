@@ -140,16 +140,28 @@ pub fn parse_time_bytes(text: &[u8]) -> Option<u32> {
     (time < 240000000 && time / 100000 % 100 < 60 && time / 1000 % 100 < 60).then_some(time)
 }
 
-// 借用数字文本并检查目标整数的取值范围。
+// 常用列不超过 18 位，累加过程在 u64 范围内，只需在末尾检查目标类型的范围。
 #[inline]
-fn integer<T: FromStr>(raw: &[u8]) -> Option<T> {
-    str::from_utf8(raw).ok()?.parse().ok()
+fn integer<T: FromStr + TryFrom<u64>>(raw: &[u8]) -> Option<T> {
+    if raw.len() > 18 || !raw.first()?.is_ascii_digit() {
+        // 负值、有符号前缀和长整数由标准库检查边界。
+        return str::from_utf8(raw).ok()?.parse().ok();
+    }
+    let mut value = 0u64;
+    for &byte in raw {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value * 10 + u64::from(digit);
+    }
+    T::try_from(value).ok()
 }
 
 // 读取八位日期整数，日历有效性由宿主检查。
 #[inline]
 fn parse_date(raw: &[u8]) -> Option<u32> {
-    if raw.len() != 8 || !raw.iter().all(u8::is_ascii_digit) {
+    if raw.len() != 8 || !raw[0].is_ascii_digit() {
         return None;
     }
     integer(raw)
@@ -312,14 +324,14 @@ fn split_fields<const N: usize>(raw: &[u8]) -> R<[&[u8]; N]> {
 
 /// 原始行情数字直接转为整数，非法内容按零展示。盘口对必需的价量另做校验。
 #[inline]
-fn number<T: FromStr + Default>(field: &[u8]) -> T {
+fn number<T: FromStr + TryFrom<u64> + Default>(field: &[u8]) -> T {
     integer(field).unwrap_or_default()
 }
 
 /// 沪市历史逐笔允许空白单号。未知的非空内容不能和匿名委托混用。
 #[inline]
 fn id(raw: &[u8]) -> R<u64> {
-    if raw.trim_ascii().is_empty() {
+    if raw.is_empty() || raw[0].is_ascii_whitespace() && raw.trim_ascii().is_empty() {
         return Ok(0);
     }
     integer(raw).ok_or_else(|| format!("无效逐笔编号 {:?}", String::from_utf8_lossy(raw)).into())
@@ -336,6 +348,17 @@ fn side(raw: &[u8]) -> R<Side> {
 }
 
 impl Tick {
+    /// 文件事件序号。撤单的母单号另存为 id，不能作为通道序号使用。
+    #[inline]
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Order(o) => o.seq,
+            Self::Trade(t) => t.seq,
+            Self::Cancel(c) => c.seq,
+            Self::Status(s) => s.seq,
+        }
+    }
+
     /// 读取委托文件中的新增、沪市撤单或状态行。
     #[inline]
     pub fn parse_order(raw: &[u8]) -> R<Self> {
@@ -355,7 +378,8 @@ impl Tick {
         let (symbol, exchange_code) = parse_symbols(f[0], f[1])?;
         let time = at.unwrap_or_else(|| parse_time_bytes(f[3]).unwrap_or_default());
         let seq = id(f[4])?;
-        if symbol.market == Market::SH && f[6] == b"S" {
+        // 部分非 A 股日包也使用 A/D/S 格式。先按消息类型分流，不能把状态 I 当买卖方向。
+        if f[6] == b"S" {
             return Ok(Self::Status(StatusRow {
                 symbol,
                 time,
@@ -369,7 +393,7 @@ impl Tick {
         let qty = number(f[9]);
         let price = number(f[8]);
         let kind = match (symbol.market, f[6]) {
-            (Market::SH, b"D") => {
+            (_, b"D") => {
                 return Ok(Self::Cancel(CancelRow {
                     symbol,
                     date,
@@ -381,7 +405,7 @@ impl Tick {
                     qty,
                 }));
             }
-            (Market::SH, b"A") | (Market::SZ, b"0" | b"2") => OrderType::Limit,
+            (_, b"A") | (Market::SZ, b"0" | b"2") => OrderType::Limit,
             (Market::SZ, b"1") => OrderType::Market,
             (Market::SZ, b"U") => OrderType::OwnBest,
             _ => OrderType::Unknown,
@@ -562,7 +586,11 @@ pub type Quote = QuoteRow;
 
 /// 快照的整数列解析失败时保留零值并记下列号，便于离线核验识别缺失数据。
 #[inline]
-fn quote_value<T: FromStr + Default>(f: &[&[u8]; 66], i: usize, invalid: &mut u64) -> T {
+fn quote_value<T: FromStr + TryFrom<u64> + Default>(
+    f: &[&[u8]; 66],
+    i: usize,
+    invalid: &mut u64,
+) -> T {
     integer(f[i]).unwrap_or_else(|| {
         *invalid |= 1 << (i - 2);
         T::default()
@@ -570,6 +598,25 @@ fn quote_value<T: FromStr + Default>(f: &[&[u8]; 66], i: usize, invalid: &mut u6
 }
 
 impl QuoteRow {
+    /// 以下掩码用于严格校验，位 0 对应自然日，位 63 对应持平品种数。
+    pub const PRICE: u64 = 1 << 2;
+    /// 快照本次成交量和笔数。
+    pub const VOLUME_AND_COUNT: u64 = (1 << 3) | (1 << 5);
+    /// 当日累计成交量。
+    pub const TOTAL_VOLUME: u64 = 1 << 9;
+    /// 当日最高、最低和开盘价。
+    pub const DAILY_PRICES: u64 = 0b111 << 11;
+    /// 买卖十档的全部价格和数量。
+    pub const DEPTH: u64 = ((1u64 << 40) - 1) << 15;
+    /// 叫卖和叫买总量。
+    pub const TOTAL_SIZES: u64 = 0b11 << 57;
+
+    /// 只检查使用到的字段组，异常数字与有效零值可在离线核对时区分。
+    #[inline]
+    pub fn valid(&self, fields: u64) -> bool {
+        self.invalid_fields & fields == 0
+    }
+
     /// 快照文件的原始列序。
     pub const HEADER: &'static str = "万得代码,交易所代码,自然日,时间,成交价,成交量,成交额,成交笔数,IOPV,成交标志,BS标志,当日累计成交量,当日成交额,最高价,最低价,开盘价,前收盘,申卖价1,申卖价2,申卖价3,申卖价4,申卖价5,申卖价6,申卖价7,申卖价8,申卖价9,申卖价10,申卖量1,申卖量2,申卖量3,申卖量4,申卖量5,申卖量6,申卖量7,申卖量8,申卖量9,申卖量10,申买价1,申买价2,申买价3,申买价4,申买价5,申买价6,申买价7,申买价8,申买价9,申买价10,申买量1,申买量2,申买量3,申买量4,申买量5,申买量6,申买量7,申买量8,申买量9,申买量10,加权平均叫卖价,加权平均叫买价,叫卖总量,叫买总量,不加权指数,品种总数,上涨品种数,下跌品种数,持平品种数";
 
@@ -770,6 +817,14 @@ mod tests {
             b"600000.SH,600000,20260105,096000000,0,18446744073709551615,A,B,bad,",
         )?;
         assert_eq!((row.id, row.time, row.price, row.qty), (u64::MAX, 0, 0, 0));
+        // 常用短数字与超长数字走不同分支，均须检查格式和目标类型的边界。
+        assert_eq!(integer::<u32>(b"4294967296"), None);
+        assert_eq!(integer::<i64>(b"2x"), None);
+        assert_eq!(
+            integer::<u64>(b"999999999999999999"),
+            Some(999_999_999_999_999_999)
+        );
+        assert_eq!(parse_date(b"+0260105"), None);
         assert_eq!(integer::<u64>(b"18446744073709551616"), None);
         assert_eq!(integer::<i64>(b"-9223372036854775808"), Some(i64::MIN));
         Ok(())
