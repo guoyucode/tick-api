@@ -1,3 +1,6 @@
+//! 策略实例只保存数据并接收宿主回调。可热更新的报单、撤单规则见 strategy/logic.rs。
+mod logic;
+
 use std::{
     cell::Cell,
     io::Write,
@@ -27,39 +30,6 @@ thread_local! {
     static 撤回股数: Cell<i64> = const { Cell::new(0) };
     static 成交数: Cell<u64> = const {Cell::new(0)};
     static 撤单数: Cell<u64> = const {Cell::new(0)};
-}
-
-impl 盘口演示 {
-    /// 本例每股每天只在早盘尝试一次，过滤后才查询盘口。
-    fn 可报单(&self, ctx: &Context<'_>) -> bool {
-        !已尝试.get() && (93_000_000..113_000_000).contains(&ctx.event.time)
-    }
-
-    /// 同一策略的多只股票共享资金。每股只检查一次，实际可用余额仍以宿主受理时为准。
-    fn 资金足够(&self, ctx: &Context<'_>, 价格: i64) -> R<bool> {
-        let 资金 = ctx.get_account().ok_or("未取得资金")?;
-        Ok(资金.available >= 价格.saturating_mul(self.买入股数))
-    }
-
-    /// 逐笔主动查询和独立盘口推送共用决策，按买一卖出隔夜持仓，空仓时按卖一买入。
-    fn 按盘口报单(&self, ctx: &Context<'_>, ob: &OrderBookView) -> R {
-        let 持仓 = 仓位.get();
-        let 结果 = if 持仓.available > 0 && ob.bids[0].price > 0 {
-            ctx.sell(ob.bids[0].price, 持仓.available)
-        } else if 持仓.qty == 0 && ob.asks[0].price > 0 {
-            if !self.资金足够(ctx, ob.asks[0].price)? {
-                已尝试.set(true);
-                return Ok(());
-            }
-            ctx.buy(ob.asks[0].price, self.买入股数)
-        } else {
-            return Ok(());
-        };
-        // 模拟拒单另有 on_trade_error 回报，避免在下一笔行情重复提交。
-        已尝试.set(true);
-        在途单号.set(结果.ok());
-        Ok(())
-    }
 }
 
 impl Strategy for 盘口演示 {
@@ -121,47 +91,19 @@ impl Strategy for 盘口演示 {
         Ok(())
     }
 
-    /// 市场委托。先看原始申报量，再用 order.orderbook() 查询同一事件的十档。
+    /// 市场委托。将本实例和当前委托借给独立的决策函数。
     fn on_order(&self, ctx: &Context<'_>, order: &Order<'_>) -> R {
-        if !self.可报单(ctx) || *order.order_qty <= 0 {
-            return Ok(());
-        }
-        let Some(ob) = order.orderbook() else {
-            return Ok(());
-        };
-        self.按盘口报单(ctx, ob)
+        logic::按委托报单(self, ctx, order)
     }
 
-    /// 只开 orderbook 也能在此交易。若同一事件的逐笔回调已尝试过，下方检查可避免重复报单。
+    /// 只开 orderbook 也能在此交易，直接使用宿主传入的十档。
     fn on_orderbook(&self, ctx: &Context<'_>, ob: &OrderBookView) -> R {
-        if !self.可报单(ctx) || ob.phase != Phase::Morning {
-            return Ok(());
-        }
-        self.按盘口报单(ctx, ob)
+        logic::按盘口报单(self, ctx, ob)
     }
 
-    /// 市场成交。若尚未报单，演示按成交价提交带事件号标签的限价买单。
+    /// 市场成交。使用成交价尝试提交带事件号标签的限价买单。
     fn on_trade(&self, ctx: &Context<'_>, trade: &Trade<'_>) -> R {
-        if !self.可报单(ctx) || 仓位.get().qty != 0 {
-            return Ok(());
-        }
-        let price = *trade.trade_price;
-        if price <= 0 || !trade.orderbook().is_some_and(|b| b.phase == Phase::Morning) {
-            return Ok(());
-        }
-        已尝试.set(true);
-        if !self.资金足够(ctx, price)? {
-            return Ok(());
-        }
-        let 请求 = OrderRequest {
-            symbol: trade.symbol,
-            side: Side::Buy,
-            price,
-            qty: self.买入股数,
-            client_tag: ctx.event.seq,
-        };
-        在途单号.set(ctx.submit_order(&请求).ok());
-        Ok(())
+        logic::按成交报单(self, ctx, trade)
     }
 
     /// 市场撤单。沪市 D 和深市 C 共用此入口，cancel.orderbook() 可查撤单后的十档。
@@ -174,20 +116,7 @@ impl Strategy for 盘口演示 {
 
     /// 原始快照。查询自己的在途单，若对手价已经超出限价，撤掉未成交余量。
     fn on_quote(&self, ctx: &Context<'_>, quote: &QuoteRow<'_>) -> R {
-        let Some(id) = 在途单号.get() else {
-            return Ok(());
-        };
-        let 单 = ctx.get_order(id).ok_or("未找到在途单")?;
-        let 偏离 = match 单.request.side {
-            Side::Buy => *quote.ask_prices[0] > 单.request.price,
-            Side::Sell => *quote.bid_prices[0] > 0 && *quote.bid_prices[0] < 单.request.price,
-        };
-        if 偏离 && 单.filled < 单.request.qty {
-            // 失败原因由 on_trade_error 处理。发出请求后等待回报，避免重复撤单。
-            在途单号.set(None);
-            let _ = ctx.cancel_order(id);
-        }
-        Ok(())
+        logic::按快照撤单(self, ctx, quote)
     }
 
     /// 自己的订单状态。受理和部分成交继续跟踪，终态清除单号。filled 是累计成交股数。

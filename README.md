@@ -4,7 +4,9 @@
 
 ## 编译示例
 
-[示例策略](strategy-example/src/strategy.rs) 是本仓库的独立动态库子项目，[lib.rs](strategy-example/src/lib.rs) 只保留动态库入口。在 tick-api 根目录运行 `cargo build --release -p strategy-example`，Windows 生成 `target/release/strategy_example.dll`，Linux 生成 `target/release/libstrategy_example.so`。在同级 tick-backtest 目录中可执行以下命令。
+示例的 [lib.rs](strategy-example/src/lib.rs) 导出动态库入口，[strategy.rs](strategy-example/src/strategy.rs) 保存状态并接收回调，[logic.rs](strategy-example/src/strategy/logic.rs) 用独立函数接收 `&盘口演示`。只改交易规则时，修改这些函数后重新编译并热替换同名库即可。旧库通过 `on_reload_before` 保存累计计数，新库通过 `on_mount` 恢复，资金和持仓由宿主保留。
+
+在 tick-api 根目录运行 `cargo build --release -p strategy-example`，Windows 生成 `target/release/strategy_example.dll`，Linux 生成 `target/release/libstrategy_example.so`。在同级 tick-backtest 目录中可执行以下命令。
 
 ```powershell
 cargo run --release -- 20260105 600000.SH 000001.SZ --strategy ../tick-api/target/release/strategy_example.dll
